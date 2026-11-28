@@ -6,6 +6,7 @@ const {
   getEventBySlug,
   updateEvent,
   publishEvent,
+  listEvents,
 } = require("../controllers/eventController");
 
 const authenticate = require("../middleware/authMiddleware");
@@ -17,6 +18,7 @@ const csrf = (req, res, next) => req.app.locals.csrf.validate(req, res, next);
 router.get("/slug/:slug", getEventBySlug);
 
 //authenticated customer routes
+router.get("/", authenticate, listEvents);
 router.post("/", authenticate, csrf, createEvent);
 router.put("/:id", authenticate, csrf, updateEvent);
 router.put("/:id/publish", authenticate, csrf, publishEvent);

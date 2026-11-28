@@ -53,6 +53,10 @@ function agent(url = () => base) {
     },
     async register(email) { await this.request('/api/auth/csrf'); return this.request('/api/auth/register', 'POST', { name: 'Synthetic owner', email, password: testPassword }); },
     async login(email) { await this.request('/api/auth/csrf'); return this.request('/api/auth/login', 'POST', { email, password: testPassword }); },
+    async mutateEvent(route, body = {}) {
+      const saved = await this.request(route.replace(/\/publish$/, ''));
+      return this.request(route, 'PUT', { ...body, expectedContentTag: saved.data.data?.contentTag });
+    },
   };
 }
 async function childHost() {
@@ -157,7 +161,7 @@ async function main() {
     assert.equal((await b.request(`/api/events/${eventId}`)).status, 404);
     assert.equal((await b.request(`/api/events/${eventId}`, 'PUT', fields)).status, 404);
     assert.equal((await b.request(`/api/events/${eventId}/publish`, 'PUT')).status, 404);
-    assert.equal((await a.request(`/api/events/${eventId}/publish`, 'PUT')).status, 200);
+    assert.equal((await a.mutateEvent(`/api/events/${eventId}/publish`)).status, 200);
     assert.equal((await a.request(`/api/events/${eventId}/rsvps`)).status, 200);
     assert.equal((await b.request(`/api/events/${eventId}/rsvps`)).status, 404);
   });
@@ -176,7 +180,10 @@ async function main() {
   await check('known publication-check/insertion race reproduced without adding transactions', async () => {
     const original = eventRepository.findPublishedEventById;
     eventRepository.findPublishedEventById = async id => {
-      const result = await original(id); await Event.updateOne({ _id: id }, { $set: { status: 'unpublished' } }); return result;
+      const result = await original(id);
+      const saved = await eventRepository.findOwnedEventById(id, (await Event.findById(id)).owner.toString());
+      await eventRepository.conditionalWrite(saved, saved.owner.toString(), { status: 'unpublished' });
+      return result;
     };
     try {
       const record = await rsvpService.createRSVP(eventId, { guestName: 'Synthetic race', status: 'attending', guestCount: 1 });

@@ -1,0 +1,36 @@
+.invitation-editor {
+  max-width: 1440px;
+  margin-inline: auto;
+}
+
+.invitation-editor__workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: start;
+}
+
+.invitation-editor .event-creation {
+  width: calc(100% - 32px);
+}
+
+.invitation-preview {
+  min-width: 0;
+  padding: 24px 16px;
+}
+
+.invitation-preview > h2 {
+  font: 1.4rem system-ui, sans-serif;
+  color: #542b38;
+  text-align: center;
+}
+
+.invitation-preview .classic-rose {
+  min-height: auto;
+  padding: 16px 0;
+}
+
+@media (max-width: 850px) {
+  .invitation-editor__workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

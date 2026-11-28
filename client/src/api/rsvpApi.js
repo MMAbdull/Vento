@@ -1,33 +1,6 @@
-const API_URL = import.meta.env.VITE_API_URL;
+import { transport } from './request';
 
-const createRSVP = async (eventId, rsvpData) => {
-  const response = await fetch(`${API_URL}/api/events/${eventId}/rsvps`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(rsvpData)
-  });
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to create RSVP");
-  }
-
-  return data;
-};
-
-const getRSVPsByEvent = async (eventId) => {
-  const response = await fetch(`${API_URL}/api/events/${eventId}/rsvps`);
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to get RSVPs");
-  }
-
-  return data;
-};
-
+// Public guest submissions deliberately bypass auth state and CSRF bootstrap.
+const createRSVP = (eventId, rsvpData) => transport.request(`/api/events/${encodeURIComponent(eventId)}/rsvps`, { method: 'POST', body: rsvpData });
+const getRSVPsByEvent = eventId => transport.request(`/api/events/${encodeURIComponent(eventId)}/rsvps`, { protected: true });
 export { createRSVP, getRSVPsByEvent };

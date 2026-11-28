@@ -1,40 +1,28 @@
-import { Routes, Route } from "react-router-dom";
-import { useState } from "react";
-import EventCreation from "./components/EventCreation";
-import EventPreview from "./components/EventPreview";
-import PublicInvitation from "./pages/PublicInvitation";
-import EventManagement from "./pages/EventManagement";
+import { Route, Routes } from 'react-router-dom';
+import ApplicationLayout from './ApplicationLayout';
+import AuthDialogProvider from './auth/AuthDialogProvider';
+import EditorProvider from './features/invitation-editor/EditorProvider';
+import EditorPage from './features/invitation-editor/EditorPage';
+import AuthPage from './pages/AuthPage';
+import PublicInvitation from './pages/PublicInvitation';
+import EventManagement from './pages/EventManagement';
+import MyInvitationsPage from './features/invitation-management/MyInvitationsPage';
 
-function App() {
-  const [event, setEvent] = useState(null);
-  const [draftEvent, setDraftEvent] = useState(null);
-
-  const handleEventSaved = (eventData) => {
-    setEvent(eventData);
-    setDraftEvent(eventData);
-  };
-
-  const handleEventPublished = (eventData) => {
-    setEvent(eventData);
-    setDraftEvent(eventData);
-  }
-
+export default function App() {
   return (
-    <Routes>
-      <Route path="/" element={
-        <div>
-          <h1>Vento</h1>
-
-          <EventCreation event={event} onCreated={handleEventSaved} onFormChange={setDraftEvent} />
-          {event && (<EventPreview event={draftEvent ? { ...event, ...draftEvent } : event} onPublished={handleEventPublished}/>)}
-
-        </div>
-      }
-      />
-      <Route path="/event/:id" element={<EventManagement />} />
-      <Route path="/invite/:eventType/:slug" element={<PublicInvitation />} />
-    </Routes>
+    <EditorProvider>
+      <AuthDialogProvider>
+        <Routes>
+          <Route element={<ApplicationLayout />}>
+            <Route path="/" element={<EditorPage />} />
+            <Route path="/login" element={<AuthPage mode="login" />} />
+            <Route path="/signup" element={<AuthPage mode="signup" />} />
+            <Route path="/event/:id" element={<EventManagement />} />
+            <Route path="/my-invitations" element={<MyInvitationsPage />} />
+            <Route path="/invite/:eventType/:slug" element={<PublicInvitation />} />
+          </Route>
+        </Routes>
+      </AuthDialogProvider>
+    </EditorProvider>
   );
 }
-
-export default App;

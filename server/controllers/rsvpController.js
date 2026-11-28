@@ -21,7 +21,7 @@ const createRSVP = async (req, res) => {
 const getRSVPsByEvent = async (req, res) => {
   try {
     const eventId = rsvpService.validateEventId(req.params.eventId);
-    const event = await eventService.findOwnedEventById(eventId, req.user.id);
+    const event = await eventService.canAccessOwnedEvent(eventId, req.user.id);
 
     if (!event) {
       return res.status(404).json({

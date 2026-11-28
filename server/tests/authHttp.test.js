@@ -9,6 +9,7 @@ const rsvpRepository = require('../repositories/rsvpRepository');
 const CollectionDouble = require('../testSupport/sessionCollection');
 const { createApp } = require('../app');
 const { IDLE_MS, ABSOLUTE_MS } = require('../services/sessionPolicy');
+const { Long } = require('mongoose').mongo;
 
 let server, base, app, collection, now, users, events;
 const ORIGIN = 'http://localhost:5173';
@@ -24,16 +25,17 @@ beforeEach(async () => {
     const user = { ...data, _id: String(users.size + 1), status: 'active', role: 'customer' };
     users.set(user._id, user); return user;
   };
-  eventRepository.createEvent = async data => { const event = { ...data, _id: '507f1f77bcf86cd799439011', status: 'draft' }; events.set(event._id, event); return event; };
+  eventRepository.createEvent = async data => { const event = { ...data, _id: '507f1f77bcf86cd799439011', status: 'draft', writeRevision: Long.ZERO }; events.set(event._id, event); return event; };
   rsvpRepository.getRSVPsByEvent = async () => [];
+  eventRepository.listOwnedEvents = async (owner, limit) => [...events.values()].filter(event => event.owner === owner).slice(0, limit + 1);
   eventRepository.findOwnedEventById = async (id, owner) => events.get(id)?.owner === owner ? events.get(id) : null;
-  eventRepository.updateOwnedEvent = async (id, owner, data) => {
-    const event = await eventRepository.findOwnedEventById(id, owner);
-    return event ? Object.assign(event, data) : null;
+  eventRepository.updateOwnedEvent = async (raw, owner, data) => {
+    const event = await eventRepository.findOwnedEventById(String(raw._id), owner);
+    return event ? Object.assign(event, data, { writeRevision: (event.writeRevision || Long.ZERO).add(Long.ONE) }) : null;
   };
-  eventRepository.publishOwnedEvent = async (id, owner, slug) => {
-    const event = await eventRepository.findOwnedEventById(id, owner);
-    return event ? Object.assign(event, { status: 'published', slug }) : null;
+  eventRepository.publishOwnedEvent = async (raw, owner, slug) => {
+    const event = await eventRepository.findOwnedEventById(String(raw._id), owner);
+    return event ? Object.assign(event, { status: 'published', slug: slug || event.slug, writeRevision: (event.writeRevision || Long.ZERO).add(Long.ONE) }) : null;
   };
   app = createApp({ client: { db: () => ({ collection: () => collection }) }, dbName: 'test',
     secret: 'http-test-only-secret-at-least-32-bytes', origins: [ORIGIN], production: false, clock: () => now });
@@ -149,9 +151,11 @@ test('HTTP owner isolation, mutation CSRF, server-owned identity and legacy JWT 
   const created = await a.request('/api/events', 'POST', { title: 'Test', owner: '2', status: 'published' });
   assert.equal(created.status, 201); assert.equal(created.data.data.owner, '1');
   assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011')).status, 200);
-  assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Updated', owner: '2' })).status, 200);
+  assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Updated' })).status, 428);
+  const saved = await a.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Updated', owner: '2', expectedContentTag: created.data.data.contentTag });
+  assert.equal(saved.status, 200);
   assert.equal(events.get('507f1f77bcf86cd799439011').owner, '1');
-  assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011/publish', 'PUT')).status, 200);
+  assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011/publish', 'PUT', { expectedContentTag: saved.data.data.contentTag })).status, 200);
   assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011/rsvps')).status, 200);
   assert.equal((await b.request('/api/events/507f1f77bcf86cd799439011')).status, 404);
   assert.equal((await b.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Stolen' })).status, 404);
@@ -238,4 +242,32 @@ test('HTTP parsing errors are bounded and do not leak request body or crash the 
   const oversized = await customer().request('/api/auth/login', 'POST', { value: 'x'.repeat(40 * 1024) });
   assert.equal(oversized.status, 413);
   assert.equal((await customer().request('/api/health')).status, 200);
+});
+
+
+test('HTTP M4 owner listing requires session, rejects owner selectors and projects private fields', async () => {
+  const a = customer(); await a.register(); const b = customer(); await b.register('b@example.com');
+  events.set('507f1f77bcf86cd799439011', { _id: '507f1f77bcf86cd799439011', owner: '1', title: 'Owned', status: 'draft', createdAt: new Date(), message: 'Private message', venue: 'Private venue' });
+  assert.equal((await customer().request('/api/events')).status, 401);
+  const listed = await a.request('/api/events?limit=20');
+  assert.equal(listed.status, 200); assert.equal(listed.data.data.items.length, 1);
+  assert.equal(listed.data.data.items[0].owner, undefined);
+  assert.equal(listed.data.data.items[0].message, undefined);
+  assert.equal(listed.data.data.items[0].venue, undefined);
+  assert.equal((await b.request('/api/events')).data.data.items.length, 0);
+  assert.equal((await a.request('/api/events?owner=1')).status, 400);
+  assert.equal((await a.request('/api/events?limit=99')).status, 400);
+});
+
+test('HTTP M4 publication rejects missing/malformed/stale preconditions and edited field bodies', async () => {
+  const a = customer(); await a.register();
+  const created = await a.request('/api/events', 'POST', { title: 'Test' });
+  const path = '/api/events/507f1f77bcf86cd799439011/publish';
+  assert.equal((await a.request(path, 'PUT')).status, 428);
+  assert.equal((await a.request(path, 'PUT', { expectedContentTag: 'bad' })).status, 400);
+  assert.equal((await a.request(path, 'PUT', { expectedContentTag: created.data.data.contentTag, title: 'Not a save' })).status, 400);
+  const saved = await a.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Changed', expectedContentTag: created.data.data.contentTag });
+  assert.equal(saved.status, 200);
+  assert.equal((await a.request(path, 'PUT', { expectedContentTag: created.data.data.contentTag })).status, 409);
+  assert.equal(events.get('507f1f77bcf86cd799439011').status, 'draft');
 });

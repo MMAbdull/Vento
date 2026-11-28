@@ -1,75 +1,21 @@
-const API_URL = import.meta.env.VITE_API_URL;
+import { ApiError, transport } from './request';
 
-const createEvent = async (eventData) => {
-  const response = await fetch(`${API_URL}/api/events`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(eventData)
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to create event");
+export const createEvent = body => transport.request('/api/events', { method: 'POST', body, protected: true, csrf: true });
+export const getEventById = id => transport.request(`/api/events/${encodeURIComponent(id)}`, { protected: true });
+export const getEventBySlug = slug => transport.request(`/api/events/slug/${encodeURIComponent(slug)}`);
+export const updateEvent = (id, fields, expectedContentTag) => transport.request(`/api/events/${encodeURIComponent(id)}`, {
+  method: 'PUT', body: { ...fields, expectedContentTag }, protected: true, csrf: true,
+});
+export const publishEvent = (id, expectedContentTag) => transport.request(`/api/events/${encodeURIComponent(id)}/publish`, {
+  method: 'PUT', body: { expectedContentTag }, protected: true, csrf: true,
+});
+export async function listEvents(cursor = null) {
+  const result = await transport.request(`/api/events?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { protected: true });
+  const page = result?.data;
+  if (!page || !Array.isArray(page.items) || !(page.nextCursor === null || typeof page.nextCursor === 'string') ||
+    !page.items.every(item => item && /^[a-f\d]{24}$/i.test(item._id) && typeof item.title === 'string' &&
+      ['draft', 'published', 'unpublished'].includes(item.status) && (item.date === undefined || typeof item.date === 'string'))) {
+    throw new ApiError('Invitation list could not be verified', { kind: 'protocol' });
   }
-
-  return data;
-};
-
-const getEventById = async (id) => {
-  const response = await fetch(`${API_URL}/api/events/${id}`);
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to get event");
-  }
-
-  return data;
-};
-
-const getEventBySlug = async (slug) => {
-  const response = await fetch(`${API_URL}/api/events/slug/${slug}`);
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to get event");
-  }
-
-  return data;
-};
-
-const updateEvent = async (id, eventData) => {
-  const response = await fetch(`${API_URL}/api/events/${id}`, {
-    method: "PUT",
-    headers: {
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(eventData)
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to update event");
-  }
-
-  return data;
-};
-
-const publishEvent = async (id) => {
-  const response = await fetch(`${API_URL}/api/events/${id}/publish`, {
-    method: "PUT",
-  });
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(data.message || "Failed to publish event");
-  }
-
-  return data;
-};
-
-export { createEvent, getEventById, getEventBySlug, updateEvent, publishEvent };
+  return result;
+}

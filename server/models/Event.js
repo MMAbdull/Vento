@@ -1,7 +1,14 @@
 const mongoose = require("mongoose");
 
+const { contentDefinition } = require('../utils/eventContent');
+
 const eventSchema = new mongoose.Schema(
   {
+    writeRevision: {
+      type: mongoose.Schema.Types.BigInt,
+      default: 0n,
+      validate: value => typeof value === 'bigint' && value >= 0n && value <= 9223372036854775807n,
+    },
     owner: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
@@ -10,58 +17,16 @@ const eventSchema = new mongoose.Schema(
     },
 
 
-    eventType: {
-      type: String,
-      required: true,
-      enum: [
-        "wedding",
-        "engagement",
-        "gender-reveal",
-        "birthday",
-        "baby-shower",
-        "anniversary",
-        "graduation",
-        "corporate",
-        "other",
-      ],
-    },
-
-    title: {
-      type: String,
-      required: true,
-      trim: true,
-    },
-
-    date: {
-      type: Date,
-      required: true,
-    },
-
-    time: {
-      type: String,
-      required: true,
-    },
-
-    venue: {
-      type: String,
-      required: true,
-      trim: true,
-    },
-
-    message: {
-      type: String,
-      trim: true,
-    },
-
-    language: {
-      type: String,
-      enum: ["ar", "en"],
-      default: "en",
-    },
-
-    theme: {
-      type: String,
-      default: "classic-rose",
+    ...contentDefinition,
+    contentModelVersion: { type: Number, enum: [2] },
+    draftSavedAt: { type: Date },
+    publishedSnapshot: {
+      type: new mongoose.Schema({
+        fields: { type: new mongoose.Schema(contentDefinition, { _id: false }), required: true },
+        publishedAt: { type: Date, default: null },
+        sourceWriteRevision: { type: String, default: null },
+      }, { _id: false }),
+      default: undefined,
     },
 
     slug: {

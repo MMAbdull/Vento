@@ -31,7 +31,9 @@ request/access logger is introduced. Startup and API store errors are generic.
 All auth responses and private routes use Cache-Control:no-store. Use
 credentials:'include' on cross-origin frontend fetches. Do not store credentials in
 browser storage. Every authentication/private mutation must send an allowed Origin, Content-Type:
-application/json, and X-CSRF-Token. Send {} for bodyless activity/logout/publish.
+application/json, and X-CSRF-Token. Send {} for bodyless activity/logout. M4
+publish requires {expectedContentTag}; see EVENT_WORKFLOW.md for save/publication
+preconditions, owner listing and the BSON Int64 revision protocol.
 
 | Method/path | Behavior |
 |---|---|

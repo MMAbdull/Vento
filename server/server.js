@@ -1,7 +1,9 @@
 require('dotenv').config();
+
 const mongoose = require('mongoose');
 const { createApp } = require('./app');
 const connectDatabase = require('./config/database');
+
 async function start() {
   const production = process.env.NODE_ENV === 'production';
   const origins = (process.env.FRONTEND_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean);

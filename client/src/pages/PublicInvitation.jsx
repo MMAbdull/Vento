@@ -1,11 +1,8 @@
 import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
 import { getEventBySlug } from "../api/eventApi";
-import ClassicRose from "../themes/classic-rose/ClassicRose";
+import { invitationThemes } from '../features/invitation-preview/themes';
 import RSVPForm from "../components/RSVPForm";
-const themes = {
-  "classic-rose": ClassicRose,
-}
 
 function PublicInvitation() {
   const { slug } = useParams();
@@ -34,7 +31,7 @@ function PublicInvitation() {
     return <p>Loading invitation...</p>;
   }
 
-  const Theme = themes[event.theme];
+  const Theme = invitationThemes[event.theme];
 
   if (!Theme) {
     return <p>Theme not found</p>;

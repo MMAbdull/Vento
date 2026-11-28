@@ -89,11 +89,11 @@ test('missing and nonpublished events never receive RSVPs', async () => {
 });
 
 test('real event repository queries both authoritative ID and published status', async () => {
-  const original = Event.findOne;
+  const original = Event.collection.findOne;
   try {
-    Event.findOne = filter => { assert.deepEqual(filter, { _id: ID, status: 'published' }); return null; };
+    Event.collection.findOne = filter => { assert.equal(String(filter._id), ID); assert.equal(filter.status, 'published'); return null; };
     assert.equal(await realPublishedLookup(ID), null);
-  } finally { Event.findOne = original; }
+  } finally { Event.collection.findOne = original; }
 });
 
 async function startHttp() {
