@@ -271,3 +271,44 @@ test('HTTP M4 publication rejects missing/malformed/stale preconditions and edit
   assert.equal((await a.request(path, 'PUT', { expectedContentTag: created.data.data.contentTag })).status, 409);
   assert.equal(events.get('507f1f77bcf86cd799439011').status, 'draft');
 });
+
+
+test('HTTP MT11 revision fence enforces auth, ownership, CSRF and strict preconditions', async () => {
+  const a = customer(); await a.register();
+  const b = customer(); await b.register('b@example.com');
+  const created = await a.request('/api/events', 'POST', { title: 'Private' });
+  const id = created.data.data._id;
+  const path = '/api/events/' + id + '/revision-fence';
+  const body = { expectedContentTag: created.data.data.contentTag };
+  const originalValidate = eventRepository.validateFields;
+  const originalFence = eventRepository.fenceOwnedEvent;
+  let writes = 0;
+  eventRepository.validateFields = async () => ({});
+  eventRepository.fenceOwnedEvent = async raw => {
+    writes++;
+    const result = { ...raw, writeRevision: raw.writeRevision.add(Long.ONE) };
+    events.set(String(raw._id), result);
+    return result;
+  };
+  try {
+    assert.equal((await customer().request(path, 'POST', body)).status, 401);
+    assert.equal((await b.request(path, 'POST', body)).status, 404);
+    assert.equal((await a.request(path, 'POST', body, { 'X-CSRF-Token': 'wrong' })).status, 403);
+    assert.equal((await a.request(path, 'POST', {})).status, 428);
+    for (const invalid of [[], { expectedContentTag: null }, { expectedContentTag: 'bad' }, { ...body, title: 'Not a save' }, { ...body, owner: '2' }]) {
+      assert.equal((await a.request(path, 'POST', invalid)).status, 400);
+    }
+    assert.equal(writes, 0);
+    const result = await a.request(path, 'POST', body);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.data.writeRevision, '1');
+    assert.equal(result.data.data.title, 'Private');
+    assert.notEqual(result.data.data.contentTag, body.expectedContentTag);
+    assert.equal(writes, 1);
+    assert.equal((await a.request(path, 'POST', body)).status, 409);
+    assert.equal(writes, 1);
+  } finally {
+    eventRepository.validateFields = originalValidate;
+    eventRepository.fenceOwnedEvent = originalFence;
+  }
+});

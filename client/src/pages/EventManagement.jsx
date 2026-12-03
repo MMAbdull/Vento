@@ -31,17 +31,17 @@ function OwnedEventView() {
   function adopt() {
     try {
       if (workspace.ownership?.eventId === id && workspace.ownership.ownerId === user.id && !recover) {
-        navigate('/');
+        navigate(`/edit/${id}`);
         return;
       }
       actions.openSaved(event, user.id, recover);
-      navigate('/');
+      navigate(`/edit/${id}`);
     } catch (failure) { setError(failure.message); setConfirm(false); }
   }
 
   function reopen() {
     if (!recover && workspace.ownership?.eventId === id && workspace.ownership.ownerId === user.id) {
-      navigate('/');
+      navigate(`/edit/${id}`);
       return;
     }
     if (recover || workspace.ownership || compareInvitationFields(workspace.fields, { fields: emptyFields() }).length) setConfirm(true);

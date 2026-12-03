@@ -29,4 +29,11 @@ module.exports = {
     return service.publishOwnedEvent(req.params.id, req.user.id, req.body.expectedContentTag);
   }),
   listEvents: handler(req => service.listOwnedEvents(req.user.id, req.query)),
+  revisionFence: handler(req => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) ||
+        Object.keys(req.body).some(key => key !== 'expectedContentTag')) {
+      throw new EventError('Revision fence accepts only a saved-version precondition');
+    }
+    return service.fenceOwnedEvent(req.params.id, req.user.id, req.body.expectedContentTag);
+  }),
 };

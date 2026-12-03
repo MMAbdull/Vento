@@ -3,6 +3,20 @@ const generateSlug = require('../utils/generateSlug');
 const { EventError, checkTag, eventDTO, revision } = require('../utils/eventVersion');
 
 const { isLegacy, publishedContent, sameContent, contentFields, publicationInfo } = require('../utils/eventContent');
+const { Long } = require('mongoose').mongo;
+
+async function fenceOwnedEvent(id, owner, expected) {
+  const raw = await owned(id, owner);
+  checkTag(raw, expected);
+  const current = revision(raw, true);
+  if (current !== 'missing' && BigInt(current) >= BigInt(Long.MAX_VALUE.toString()) - 1n) {
+    throw new EventError('Invitation revision capacity requires review', 503);
+  }
+  if (!['draft', 'published', 'unpublished'].includes(raw.status)) throw new EventError('Invitation cannot be recovered', 409);
+  eventDTO(raw);
+  await repository.validateFields(raw, {});
+  return eventDTO(await repository.fenceOwnedEvent(raw, owner));
+}
 
 function validateId(id) {
   if (typeof id !== 'string' || !/^[a-f\d]{24}$/i.test(id)) throw new EventError('Invalid event ID');
@@ -92,4 +106,4 @@ async function listOwnedEvents(owner, query) {
   }), nextCursor };
 }
 
-module.exports = { createEvent, findOwnedEventById, canAccessOwnedEvent, findEventBySlug, updateOwnedEvent, publishOwnedEvent, listOwnedEvents };
+module.exports = { createEvent, findOwnedEventById, canAccessOwnedEvent, findEventBySlug, updateOwnedEvent, publishOwnedEvent, listOwnedEvents, fenceOwnedEvent };

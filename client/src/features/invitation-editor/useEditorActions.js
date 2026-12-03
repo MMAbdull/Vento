@@ -1,4 +1,6 @@
 import { createEvent, updateEvent } from '../../api/eventApi';
+import { useEffect, useRef } from 'react';
+import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiError } from '../../api/request';
 import { useAuth } from '../../auth/AuthContext';
 import { useAuthDialog } from '../../auth/AuthDialogContext';
@@ -10,6 +12,12 @@ export function useEditorActions() {
   const { openAuth } = useAuthDialog();
   const { workspace, actions } = useEditor();
   const currentUser = useCurrentUser();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const saveOrigin = useRef(null);
+  useEffect(() => {
+    return () => { saveOrigin.current = null; };
+  }, [location.key]);
 
   async function save() {
     const submitted = actions.getSnapshot();
@@ -19,6 +27,7 @@ export function useEditorActions() {
     if (submitted.ownership && submitted.ownership.ownerId !== user.id) return false;
     const operation = actions.beginOperation(submitted.ownership ? 'save' : 'create', user.id);
     if (!operation) return false;
+    saveOrigin.current = operation;
     try {
       const result = submitted.ownership
         ? await updateEvent(submitted.ownership.eventId, submitted.fields, submitted.confirmedSaved?.contentTag)
@@ -27,6 +36,9 @@ export function useEditorActions() {
       if (currentUser.current !== user) throw new ApiError('Session changed; save outcome needs review', { kind: 'protocol' });
       if (!actions.confirmSave(result.data, user.id, submitted)) {
         throw new ApiError('Workspace changed; save outcome requires review', { kind: 'protocol' });
+      }
+      if (!submitted.ownership && saveOrigin.current === operation) {
+        navigate(`/edit/${result.data._id}`, { replace: true });
       }
       return true;
     } catch (failure) {

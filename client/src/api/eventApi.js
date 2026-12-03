@@ -9,6 +9,9 @@ export const updateEvent = (id, fields, expectedContentTag) => transport.request
 export const publishEvent = (id, expectedContentTag) => transport.request(`/api/events/${encodeURIComponent(id)}/publish`, {
   method: 'PUT', body: { expectedContentTag }, protected: true, csrf: true,
 });
+export const fenceEventRevision = (id, expectedContentTag) => transport.request(`/api/events/${encodeURIComponent(id)}/revision-fence`, {
+  method: 'POST', body: { expectedContentTag }, protected: true, csrf: true,
+});
 export async function listEvents(cursor = null) {
   const result = await transport.request(`/api/events?limit=20${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { protected: true });
   const page = result?.data;

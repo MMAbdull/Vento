@@ -7,6 +7,7 @@ const {
   updateEvent,
   publishEvent,
   listEvents,
+  revisionFence,
 } = require("../controllers/eventController");
 
 const authenticate = require("../middleware/authMiddleware");
@@ -22,6 +23,7 @@ router.get("/", authenticate, listEvents);
 router.post("/", authenticate, csrf, createEvent);
 router.put("/:id", authenticate, csrf, updateEvent);
 router.put("/:id/publish", authenticate, csrf, publishEvent);
+router.post("/:id/revision-fence", authenticate, csrf, revisionFence);
 router.get("/:id", authenticate, getEventById);
 
 module.exports = router;

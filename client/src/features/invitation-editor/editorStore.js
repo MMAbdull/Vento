@@ -100,6 +100,26 @@ export function createEditorStore({ storage = createGuestDraftStorage(), initial
     });
   }
 
+  function beginRecoveryFence(ownerId, uncertain, expectedTag) {
+    if (!workspace.ownership || workspace.ownership.ownerId !== ownerId ||
+        workspace.operation.pending || workspace.operation.uncertain !== uncertain || !uncertain ||
+        uncertain.ownerId !== ownerId) return null;
+    const pending = { kind: 'fence', ownerId, ledgerKey: operationKey(workspace), expectedTag };
+    const operation = { ...workspace.operation, pending };
+    operations.set(pending.ledgerKey, operation);
+    update({ ...workspace, operation });
+    return pending;
+  }
+
+  function settleRecoveryFence(pending, error) {
+    const current = operations.get(pending.ledgerKey);
+    if (current?.pending !== pending) return false;
+    const operation = { ...current, pending: null, error: error ?? current.error };
+    operations.set(pending.ledgerKey, operation);
+    if (operationKey(workspace) === pending.ledgerKey) update({ ...workspace, operation });
+    return true;
+  }
+
   function openSaved(event, ownerId, keepFields = false) {
     if (workspace.operation.pending) throw new Error('Wait for the pending request before replacing this workspace.');
     const snapshot = savedSnapshot(event);
@@ -131,6 +151,7 @@ export function createEditorStore({ storage = createGuestDraftStorage(), initial
     getSnapshot: () => workspace,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     editField, confirmSave, confirmPublish, beginOperation, failOperation, reconcile, openSaved, clearPrivate, retryGuestCleanup,
+    beginRecoveryFence, settleRecoveryFence,
     startGuest() { if (!workspace.operation.pending) update(guestWorkspace()); },
   };
 }

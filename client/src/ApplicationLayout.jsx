@@ -1,4 +1,4 @@
-import { Outlet, useLocation } from 'react-router-dom';
+import { Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from './auth/AuthContext';
 import { useAuthDialog } from './auth/AuthDialogContext';
 import AuthNavigation from './auth/AuthNavigation';
@@ -9,12 +9,14 @@ import './styles/auth.css';
 export default function ApplicationLayout() {
   const auth = useAuth();
   const location = useLocation();
+  const navigate = useNavigate();
   const dialog = useAuthDialog();
   const editorSession = useEditorSession();
 
   function afterLogout() {
     editorSession.clearPrivate();
     dialog.clearNotice();
+    if (location.pathname === '/' || location.pathname.startsWith('/edit/')) navigate('/', { replace: true });
   }
 
   return (

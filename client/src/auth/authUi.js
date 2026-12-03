@@ -42,5 +42,5 @@ export function authErrorMessage(error, mode, language) {
 
 // Only known application destinations are accepted; query/hash and external URLs are discarded.
 export function safeReturnTo(value) {
-  return typeof value === 'string' && (value === '/' || value === '/my-invitations' || /^\/event\/[a-f\d]{24}$/i.test(value)) ? value : '/';
+  return typeof value === 'string' && (value === '/' || value === '/my-invitations' || /^\/(event|edit)\/[a-f\d]{24}$/i.test(value)) ? value : '/';
 }

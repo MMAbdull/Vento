@@ -27,7 +27,8 @@ export default function AuthNavigation({ language, onLanguageChange, onLogout, o
 
   function promptInEditor(event, mode) {
     const modifiedClick = event.ctrlKey || event.metaKey || event.shiftKey || event.altKey;
-    if (location.pathname !== '/' || modifiedClick) return;
+    const inEditor = location.pathname === '/' || /^\/edit\/[a-f\d]{24}$/i.test(location.pathname);
+    if (!inEditor || modifiedClick) return;
     event.preventDefault();
     onAuthenticate(mode);
   }

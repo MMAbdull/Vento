@@ -337,3 +337,117 @@ test('frozen publication: existing RSVP references survive saves and publication
     assert.equal(collection.rows[0].slug, first.slug);
   } finally { rsvpRepository.createRSVP = originalCreate; }
 });
+
+
+test('MT11 fence changes only BSON revision and returns the authoritative tag without timestamps or publication changes', async () => {
+  await service.publishOwnedEvent(String(id), String(owner), contentTag(await read()));
+  await service.updateOwnedEvent(String(id), String(owner), { title: 'Private edits', message: null }, contentTag(await read()));
+  const before = await read();
+  const result = await service.fenceOwnedEvent(String(id), String(owner), contentTag(before));
+  const after = await read();
+  assert.deepEqual(after, { ...before, writeRevision: before.writeRevision.add(Long.ONE) });
+  assert.deepEqual(collection.lastOperation.update, { $inc: { writeRevision: Long.ONE } });
+  assert.equal(collection.lastOperation.options.returnDocument, 'after');
+  assert.equal(result.contentTag, contentTag(after));
+  assert.equal(result.writeRevision, after.writeRevision.toString());
+  assert.deepEqual(await service.findEventBySlug(before.slug), eventDTO(before, false));
+});
+
+test('MT11 original save wins before fence and stale fence never retries', async () => {
+  const raw = await read();
+  await service.updateOwnedEvent(String(id), String(owner), { title: 'Original saved' }, contentTag(raw));
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(owner), contentTag(raw)), { statusCode: 409 });
+  assert.equal(collection.writes, 1);
+  assert.equal(collection.rows[0].title, 'Original saved');
+});
+
+test('MT11 fence wins against delayed Save and Publish filters already read by the original requests', async () => {
+  const raw = await read();
+  await service.fenceOwnedEvent(String(id), String(owner), contentTag(raw));
+  await assert.rejects(repo.updateOwnedEvent(raw, String(owner), { title: 'Delayed' }), { statusCode: 409 });
+  await assert.rejects(repo.publishOwnedEvent(raw, String(owner), 'delayed-link'), { statusCode: 409 });
+  await assert.rejects(service.publishOwnedEvent(String(id), String(owner), contentTag(raw)), { statusCode: 409 });
+  assert.equal(collection.writes, 1);
+  assert.equal(collection.rows[0].status, 'draft');
+});
+
+test('MT11 publication wins before fence; fence cannot change or hide the winning published state', async () => {
+  const tag = contentTag(await read());
+  const published = await service.publishOwnedEvent(String(id), String(owner), tag);
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(owner), tag), { statusCode: 409 });
+  assert.equal((await service.findEventBySlug(published.slug)).title, 'A');
+  assert.equal(collection.writes, 1);
+});
+
+for (const competing of ['save', 'publish', 'fence']) {
+  test('MT11 modeled fence versus simultaneous ' + competing + ' has one winner', async () => {
+    const tag = contentTag(await read());
+    const second = competing === 'save' ? () => service.updateOwnedEvent(String(id), String(owner), { title: 'Other' }, tag)
+      : competing === 'publish' ? () => service.publishOwnedEvent(String(id), String(owner), tag)
+        : () => service.fenceOwnedEvent(String(id), String(owner), tag);
+    const results = await Promise.allSettled([service.fenceOwnedEvent(String(id), String(owner), tag), second()]);
+    assert.equal(results.filter(item => item.status === 'fulfilled').length, 1);
+    assert.equal(results.find(item => item.status === 'rejected').reason.statusCode, 409);
+    assert.equal(collection.writes, 1);
+  });
+}
+
+test('MT11 legacy absent revision becomes Long one without converting content or changing optional missing fields', async () => {
+  delete collection.rows[0].writeRevision;
+  delete collection.rows[0].message;
+  delete collection.rows[0].updatedAt;
+  Object.assign(collection.rows[0], { status: 'published', slug: 'legacy-link' });
+  const raw = await read();
+  const tag = contentTag(raw);
+  const result = await service.fenceOwnedEvent(String(id), String(owner), tag);
+  assert.equal(result.writeRevision, '1');
+  assert.deepEqual(await read(), { ...raw, writeRevision: Long.ONE });
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(owner), tag), { statusCode: 409 });
+});
+
+for (const counter of [null, 0, Long.NEG_ONE, Long.MAX_VALUE, Long.MAX_VALUE.subtract(Long.ONE)]) {
+  test('MT11 rejects invalid/exhausted/reserved-final-slot revision ' + String(counter), async () => {
+    collection.rows[0].writeRevision = counter;
+    await assert.rejects(async () => service.fenceOwnedEvent(String(id), String(owner), contentTag(await read())), { statusCode: 503 });
+    assert.equal(collection.writes, 0);
+  });
+}
+
+test('MT11 penultimate usable fence keeps a revision available for the subsequent manual save', async () => {
+  collection.rows[0].writeRevision = Long.MAX_VALUE.subtract(Long.fromInt(2));
+  const result = await service.fenceOwnedEvent(String(id), String(owner), contentTag(await read()));
+  assert.equal(result.writeRevision, Long.MAX_VALUE.subtract(Long.ONE).toString());
+  await service.updateOwnedEvent(String(id), String(owner), { title: 'Explicit manual save' }, result.contentTag);
+  assert.equal(collection.rows[0].writeRevision.toString(), Long.MAX_VALUE.toString());
+});
+
+test('MT11 malformed/stale/missing preconditions and foreign ownership reject without writes', async () => {
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(owner)), { statusCode: 428 });
+  for (const tag of ['bad', null, 123, contentTag(await read()).replace('v2:', 'v1:')]) {
+    await assert.rejects(service.fenceOwnedEvent(String(id), String(owner), tag), error => [400, 409].includes(error.statusCode));
+  }
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(new ObjectId()), contentTag(await read())), { statusCode: 404 });
+  assert.equal(collection.writes, 0);
+});
+
+test('MT11 exact-content interference defeats fence even when an external writer did not increment revision', async () => {
+  const raw = await read();
+  collection.rows[0].message = null;
+  await assert.rejects(repo.fenceOwnedEvent(raw, String(owner)), { statusCode: 409 });
+  assert.equal(collection.writes, 0);
+});
+
+
+test('MT11 fence refuses malformed publication state without rewriting or repairing it', async () => {
+  Object.assign(collection.rows[0], { status: 'published', slug: 'invalid-snapshot', contentModelVersion: 2, publishedSnapshot: null });
+  const before = await read();
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(owner), contentTag(before)), { statusCode: 503 });
+  assert.deepEqual(await read(), before);
+  assert.equal(collection.writes, 0);
+});
+
+test('MT11 fence rejects deleted invitations without consuming a revision', async () => {
+  collection.rows[0].status = 'deleted';
+  await assert.rejects(service.fenceOwnedEvent(String(id), String(owner), contentTag(await read())), { statusCode: 409 });
+  assert.equal(collection.writes, 0);
+});

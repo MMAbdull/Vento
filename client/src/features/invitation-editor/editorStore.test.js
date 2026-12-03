@@ -166,3 +166,46 @@ describe('M4 guarded manual guest cleanup', () => {
     expect(browser.removeItem).toHaveBeenCalledTimes(1);
   });
 });
+
+
+describe('MT11 revision fence lifecycle', () => {
+  function uncertainStore() {
+    const store = createEditorStore({ storage: { read: () => ({ fields: null }), write: () => null } });
+    store.openSaved(event, 'owner-a');
+    store.editField('title', 'Local unsaved');
+    const original = store.beginOperation('save', 'owner-a');
+    store.failOperation(original, { kind: 'network' });
+    return { store, original };
+  }
+
+  it('allows one owner fence while preserving original uncertainty and local fields', () => {
+    const { store, original } = uncertainStore();
+    expect(store.beginRecoveryFence('other-owner', original, event.contentTag)).toBeNull();
+    const fence = store.beginRecoveryFence('owner-a', original, event.contentTag);
+    expect(fence.kind).toBe('fence');
+    expect(store.getSnapshot().operation.uncertain).toBe(original);
+    expect(store.beginRecoveryFence('owner-a', original, event.contentTag)).toBeNull();
+    expect(store.beginOperation('save', 'owner-a')).toBeNull();
+    store.settleRecoveryFence(fence);
+    expect(store.getSnapshot().operation.uncertain).toBe(original);
+    expect(store.getSnapshot().confirmedSaved.contentTag).toBe(event.contentTag);
+    store.reconcile(eventFixture({ ...event }, 1));
+    expect(store.getSnapshot().operation.uncertain).toBeNull();
+    expect(store.getSnapshot().fields.title).toBe('Local unsaved');
+  });
+
+  it('lost/failed fence receipts survive logout and cannot settle a newer operation', () => {
+    const { store, original } = uncertainStore();
+    const fence = store.beginRecoveryFence('owner-a', original, event.contentTag);
+    store.clearPrivate();
+    store.settleRecoveryFence(fence, 'Outcome unknown');
+    store.openSaved(event, 'owner-a');
+    expect(store.getSnapshot().operation.uncertain).toBe(original);
+    expect(store.getSnapshot().operation.error).toBe('Outcome unknown');
+    const next = store.beginRecoveryFence('owner-a', original, event.contentTag);
+    expect(store.settleRecoveryFence(fence)).toBe(false);
+    expect(store.getSnapshot().operation.pending).toBe(next);
+    store.settleRecoveryFence(next);
+    expect(() => store.reconcile(event)).toThrow(/timed-out request/);
+  });
+});

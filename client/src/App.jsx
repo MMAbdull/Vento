@@ -2,7 +2,7 @@ import { Route, Routes } from 'react-router-dom';
 import ApplicationLayout from './ApplicationLayout';
 import AuthDialogProvider from './auth/AuthDialogProvider';
 import EditorProvider from './features/invitation-editor/EditorProvider';
-import EditorPage from './features/invitation-editor/EditorPage';
+import EditorRoute from './features/invitation-editor/EditorRoute';
 import AuthPage from './pages/AuthPage';
 import PublicInvitation from './pages/PublicInvitation';
 import EventManagement from './pages/EventManagement';
@@ -14,7 +14,8 @@ export default function App() {
       <AuthDialogProvider>
         <Routes>
           <Route element={<ApplicationLayout />}>
-            <Route path="/" element={<EditorPage />} />
+            <Route path="/" element={<EditorRoute />} />
+            <Route path="/edit/:id" element={<EditorRoute />} />
             <Route path="/login" element={<AuthPage mode="login" />} />
             <Route path="/signup" element={<AuthPage mode="signup" />} />
             <Route path="/event/:id" element={<EventManagement />} />

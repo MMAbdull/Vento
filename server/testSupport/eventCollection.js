@@ -32,7 +32,7 @@ class EventCollectionDouble {
     this.lastOperation = { filter, update, options };
     const raw = this.rows.find(row => matches(row, filter));
     if (!raw) return null;
-    Object.assign(raw, clone(update.$set));
+    if (update.$set) Object.assign(raw, clone(update.$set));
     raw.writeRevision = (raw.writeRevision || Long.ZERO).add(update.$inc.writeRevision);
     this.writes++;
     return clone(raw);

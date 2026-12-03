@@ -144,14 +144,14 @@ describe('M2 routes and authentication forms', () => {
     await act(async () => pending.resolve(response({ user: customer, csrfToken: 'rotated' })));
     expect(authPosts(fetcher)).toHaveLength(1);
   });
-  it.each(['https://evil.example', '//evil.example', '/\\evil.example', '/login', '/event/not-an-id', '/?next=https://evil.example'])('rejects unsafe return destination %s', async returnTo => {
+  it.each(['https://evil.example', '//evil.example', '/\\evil.example', '/login', '/event/not-an-id', '/edit/not-an-id', '/edit/0123456789abcdef01234567?next=https://evil.example', '/?next=https://evil.example'])('rejects unsafe return destination %s', async returnTo => {
     expect(safeReturnTo(returnTo)).toBe('/');
   });
   it('allows only known same-app destinations, including owner routes', () => {
     expect(safeReturnTo(`/event/${eventId}`)).toBe(`/event/${eventId}`);
     expect(safeReturnTo('/')).toBe('/');
   });
-  it.each(['https://evil.example', `/event/${eventId}`])('validates the actual dedicated-page return flow: %s', async returnTo => {
+  it.each(['https://evil.example', `/event/${eventId}`, `/edit/${eventId}`])('validates the actual dedicated-page return flow: %s', async returnTo => {
     const { store, fetcher } = setup({ initial: { pathname: '/login', state: { returnTo } } });
     await ready(store); fillAuth(); fireEvent.click(screen.getByRole('button', { name: 'Log in', exact: true }));
     await waitFor(() => expect(screen.getByTestId('route').textContent).toBe(returnTo.startsWith('https:') ? '/' : returnTo));
@@ -302,6 +302,7 @@ describe('M2 logout and private views', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Create Event' }));
     await screen.findByRole('button', { name: 'Save Changes' });
     fireEvent.click(screen.getByRole('button', { name: 'Log out' })); await screen.findByText('You are logged out.');
+    await waitFor(() => expect(screen.getByTestId('route').textContent).toBe('/'));
     expect(screen.getByLabelText('Event Title').value).toBe(''); expect(screen.queryByText('RSVP Responses')).toBeNull();
   });
   it('logout preserves a guest-origin unsaved invitation', async () => {
@@ -331,6 +332,6 @@ describe('M2 logout and private views', () => {
     fireEvent.click(dialog.getByRole('button', { name: 'Log in', exact: true }));
     await screen.findByText('Customer B');
     expect(screen.queryByLabelText('Event Title')).toBeNull();
-    expect(screen.getByText('Your invitation is kept in memory')).toBeTruthy(); expect(writes).toBe(1);
+    expect(await screen.findByText('Invitation not found or unavailable to this account.')).toBeTruthy(); expect(writes).toBe(1);
   });
 });

@@ -37,14 +37,24 @@ async function findOwnedEventById(id, owner) {
   return Event.collection.findOne({ _id: new ObjectId(id), owner: new ObjectId(owner) }, rawOptions);
 }
 
-async function conditionalWrite(raw, owner, changes, now = new Date()) {
+async function applyConditionalUpdate(raw, owner, update) {
   const result = await Event.collection.findOneAndUpdate(
     conditionalFilter(raw, new ObjectId(owner)),
-    { $set: { ...changes, updatedAt: now }, $inc: { writeRevision: Long.ONE } },
+    update,
     { ...rawOptions, returnDocument: 'after', includeResultMetadata: false, upsert: false, collation: { locale: 'simple' } },
   );
   if (!result) throw new EventError('Saved invitation changed. Review the server version before continuing.', 409);
   return result;
+}
+
+function conditionalWrite(raw, owner, changes, now = new Date()) {
+  return applyConditionalUpdate(raw, owner, {
+    $set: { ...changes, updatedAt: now }, $inc: { writeRevision: Long.ONE },
+  });
+}
+
+function fenceOwnedEvent(raw, owner) {
+  return applyConditionalUpdate(raw, owner, { $inc: { writeRevision: Long.ONE } });
 }
 
 async function updateOwnedEvent(raw, owner, fields) {
@@ -99,7 +109,7 @@ async function listOwnedEvents(owner, limit, cursor) {
 }
 
 module.exports = {
-  createEvent, findOwnedEventById, updateOwnedEvent, publishOwnedEvent, conditionalWrite,
+  createEvent, findOwnedEventById, updateOwnedEvent, publishOwnedEvent, conditionalWrite, fenceOwnedEvent,
   validateFields, listOwnedEvents, findEventBySlug,
   findPublishedEventById: async id => {
     const raw = await Event.collection.findOne({ _id: new ObjectId(id), status: 'published' }, rawOptions);
