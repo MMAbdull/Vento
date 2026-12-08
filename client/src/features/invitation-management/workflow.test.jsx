@@ -8,10 +8,12 @@ import { createAuthStore } from '../../auth/authStore';
 import { createAuthApi } from '../../api/authApi';
 import { transport } from '../../api/request';
 import { eventFixture } from '../../testSupport/eventFixture';
+import { draftProtocolMock } from '../../testSupport/draftProtocolMock';
 import { compareInvitationFields, editableFields, FIELD_LABELS, savedSnapshot } from './compareInvitationFields';
 import { validateRSVP } from '../rsvp/validateRSVP';
 import { GUEST_DRAFT_KEY } from '../invitation-editor/guestDraftStorage';
 import { createEditorStore } from '../invitation-editor/editorStore';
+import { draftRecoveryApi } from '../../api/draftRecoveryApi';
 
 const owner = { id: 'owner-a', name: 'Owner A', email: 'a@example.test' };
 const id = '0123456789abcdef01234567';
@@ -43,12 +45,13 @@ function NavigationProbe() {
     <button onClick={() => navigate('/edit/1123456789abcdef01234567')}>Visit another editor</button>
     <button onClick={() => navigate('/')}>Visit new editor</button>
     <button onClick={() => navigate('/event/' + id)}>Visit management</button>
+    <button onClick={() => navigate('/my-invitations?recover=1')}>Inspect invitations</button>
   </>;
 }
 
-function setup({ initial = `/event/${id}`, event = eventFixture(), published, override = {} } = {}) {
+function setup({ initial = `/event/${id}`, event = eventFixture(), published, override = {}, notifications } = {}) {
   const server = { event, published: published ?? (event.status === 'published' ? { ...event } : null), user: owner, rows: [event] };
-  const fetcher = vi.fn(async (url, options) => {
+  const handle = async (url, options) => {
     const path = new URL(url, 'http://test.local').pathname;
     if (override[`${options.method} ${path}`]) return override[`${options.method} ${path}`](options, server, new URL(url, 'http://test.local').searchParams);
     if (path === '/api/auth/me') return response({ user: server.user, csrfToken: 'session' });
@@ -82,11 +85,14 @@ function setup({ initial = `/event/${id}`, event = eventFixture(), published, ov
       return response({ data: server.event });
     }
     throw new Error(`Unmocked ${path}`);
-  });
+  };
+  const protocol = draftProtocolMock({ owner: () => server.user?.id, eventId: id, dispatch: handle, getEvent: () => server.event });
+  const fetcher = vi.fn(async (url, options) => await protocol.handle(url, options) ?? handle(url, options));
+  fetcher.eventWrites = protocol.eventWrites;
   vi.stubGlobal('fetch', fetcher);
-  const auth = createAuthStore(createAuthApi(transport), transport);
+  const auth = createAuthStore(createAuthApi(transport), transport, notifications);
   const view = render(<StrictMode><MemoryRouter initialEntries={[initial]}><AuthProvider store={auth}><App /><NavigationProbe /></AuthProvider></MemoryRouter></StrictMode>);
-  return { ...view, server, fetcher, auth };
+  return { ...view, server, fetcher, auth, protocol };
 }
 
 async function openEditor() {
@@ -95,7 +101,7 @@ async function openEditor() {
 }
 
 function writes(fetcher) {
-  return fetcher.mock.calls.filter(([url, options]) => url.includes('/api/events') && ['POST', 'PUT'].includes(options.method));
+  return [...fetcher.mock.calls, ...fetcher.eventWrites].filter(([url, options]) => url.includes('/api/events') && ['POST', 'PUT'].includes(options.method));
 }
 
 async function publishDialog() {
@@ -104,9 +110,8 @@ async function publishDialog() {
 }
 
 describe('M4 field comparison', () => {
-  it('keeps uncertain operations associated with their event across workspace replacement and logout', () => {
-    const storage = { read: () => ({ fields: null }), clearAfterSave: () => null, write: () => null };
-    const store = createEditorStore({ storage });
+  it('clears private uncertain receipts at logout and ignores the late response', () => {
+    const store = createEditorStore();
     const first = eventFixture();
     store.openSaved(first, owner.id);
     const pending = store.beginOperation('save', owner.id);
@@ -114,9 +119,8 @@ describe('M4 field comparison', () => {
     store.failOperation(pending, { kind: 'network' });
     store.openSaved(eventFixture({ _id: '1123456789abcdef01234567' }), owner.id);
     store.openSaved(first, owner.id);
-    expect(store.getSnapshot().operation.uncertain).toBeTruthy();
-    expect(() => store.reconcile(first)).toThrow(/timed-out request/);
-    expect(() => store.reconcile(eventFixture({ title: 'Unversioned change' }))).toThrow(/newer revision/);
+    expect(store.getSnapshot().operation.uncertain).toBeNull();
+    expect(store.getSnapshot().fields.title).toBe(first.title);
     store.reconcile(eventFixture({}, 1));
     expect(store.getSnapshot().operation.uncertain).toBeNull();
   });
@@ -210,7 +214,7 @@ describe('M4 publication intent and explicit actions', () => {
     const dialog = within(await screen.findByRole('dialog', { name: 'Review server saved version' }));
     expect(dialog.getAllByText('Other tab saved').length).toBeGreaterThan(0);
     fireEvent.click(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    expect(screen.getByLabelText('Event Title').value).toBe('Submitted title');
+    await waitFor(() => expect(screen.getByLabelText('Event Title').value).toBe('Submitted title'));
     expect(writes(fetcher)).toHaveLength(0);
   });
 
@@ -227,28 +231,22 @@ describe('M4 publication intent and explicit actions', () => {
     expect(writes(fetcher)).toHaveLength(1);
   });
 
-  it('a save pending or ambiguous blocks publish; unchanged GET does not resolve uncertainty', async () => {
+  it('blocks publication while verification is unavailable and accepts later completion without replay', async () => {
     const { fetcher, server } = setup({ override: {
-      [`PUT /api/events/${id}`]: () => { throw new TypeError('offline'); },
+      ['PUT /api/events/' + id]: () => { throw new TypeError('offline'); },
+      ['POST /api/events/' + id + '/revision-fence']: () => { throw new TypeError('offline'); },
     } });
     await openEditor();
     fireEvent.change(screen.getByLabelText('Venue'), { target: { value: 'Unsaved venue' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await screen.findByText(/Outcome is uncertain/);
+    await screen.findByRole('button', { name: 'Check saved progress' });
     expect(screen.getByRole('button', { name: 'Publish Event' }).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    let dialog = within(await screen.findByRole('dialog', { name: 'Review server saved version' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    await dialog.findByText(/timed-out request may still finish/);
-    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
     server.event = eventFixture({ venue: 'Unsaved venue' }, 1);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    dialog = within(await screen.findByRole('dialog', { name: 'Review server saved version' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    expect(screen.getByRole('button', { name: 'Publish Event' }).disabled).toBe(false);
-    expect(writes(fetcher)).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Check saved progress' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Publish Event' }).disabled).toBe(false));
+    expect(writes(fetcher).filter(([url]) => !url.endsWith('/revision-fence'))).toHaveLength(1);
+    expect(screen.getByLabelText('Venue').value).toBe('Unsaved venue');
   });
-
   it('blocks publication while a save is pending and preserves edits made during it', async () => {
     let finish;
     const pending = new Promise(resolve => { finish = resolve; });
@@ -286,6 +284,67 @@ describe('M4 publication intent and explicit actions', () => {
   });
 });
 
+describe('M5-08 connected publication and remote session regressions', () => {
+  it('restored autosaved-only fields stay private through dirty Cancel and dialog Save until explicit publication', async () => {
+    const { protocol, auth, server, fetcher } = setup({ event: eventFixture({ status: 'published', slug: 'stable-restored-link' }) });
+    await waitFor(() => expect(auth.getSnapshot().initialLoading).toBe(false));
+    await draftRecoveryApi.openEvent(id);
+    protocol.change({ fields: { ...protocol.getCopy().fields, title: 'Autosaved-only restored fields' } });
+    await openEditor();
+    await waitFor(() => expect(screen.getByLabelText('Event Title').value).toBe('Autosaved-only restored fields'));
+    expect(server.published.title).toBe('Submitted title');
+    fireEvent.click(screen.getByRole('button', { name: 'Publish Updates' }));
+    let dialog = within(await screen.findByRole('dialog'));
+    expect(dialog.getAllByRole('button').map(button => button.textContent)).toEqual(['Save Changes', 'Publish Last Saved Version', 'Cancel']);
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    expect(writes(fetcher)).toHaveLength(0);
+    fireEvent.click(screen.getByRole('button', { name: 'Publish Updates' }));
+    dialog = within(await screen.findByRole('dialog'));
+    fireEvent.click(dialog.getByRole('button', { name: 'Save Changes', exact: true }));
+    await waitFor(() => expect(server.event.title).toBe('Autosaved-only restored fields'));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Publish Updates' }).disabled).toBe(false));
+    expect(server.published.title).toBe('Submitted title');
+    expect(writes(fetcher)).toHaveLength(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Publish Updates' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm Publish' }));
+    await waitFor(() => expect(server.published.title).toBe('Autosaved-only restored fields'));
+    expect(server.event.slug).toBe('stable-restored-link');
+    expect(writes(fetcher)).toHaveLength(2);
+  });
+
+  it('remote session invalidation closes publication and ignores a delayed verification response', async () => {
+    let remote, finish;
+    let hold = false;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const { fetcher } = setup({ notifications: receive => {
+      remote = receive; return { send: vi.fn(), close: vi.fn() };
+    }, override: { ['GET /api/events/' + id]: (options, server) => hold ? pending : response({ data: server.event }) } });
+    await openEditor();
+    hold = true;
+    fireEvent.click(screen.getByRole('button', { name: 'Publish Event' }));
+    await act(async () => remote('changing'));
+    expect(screen.queryByLabelText('Event Title')).toBeNull();
+    await act(async () => finish(response({ data: eventFixture() })));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.queryByText('Submitted title')).toBeNull();
+    expect(writes(fetcher)).toHaveLength(0);
+  });
+
+  it('remote account change cannot resurrect private fields from a held restoration', async () => {
+    let remote, finish;
+    const pending = new Promise(resolve => { finish = resolve; });
+    const { fetcher } = setup({ initial: '/edit/' + id, notifications: receive => {
+      remote = receive; return { send: vi.fn(), close: vi.fn() };
+    }, override: { ['GET /api/events/' + id]: () => pending } });
+    await screen.findByText('Loading saved invitation…');
+    await act(async () => remote('changing'));
+    await act(async () => finish(response({ data: eventFixture({ title: 'Stale private result' }) })));
+    expect(screen.queryByLabelText('Event Title')).toBeNull();
+    expect(screen.queryByText('Stale private result')).toBeNull();
+    expect(writes(fetcher)).toHaveLength(0);
+  });
+});
+
 describe('M4 owner listing/reopening and manual recovery', () => {
   it('loads paginated invitations and handles empty and failed lists', async () => {
     setup({ initial: '/my-invitations', override: { 'GET /api/events': (options, server, query) => {
@@ -305,7 +364,7 @@ describe('M4 owner listing/reopening and manual recovery', () => {
     else await screen.findByRole('alert');
     expect(writes(fetcher)).toHaveLength(0);
   });
-  it('lists invitations and requires explicit replacement of guest fields', async () => {
+  it('lists invitations and requires explicit replacement of unsaved fields', async () => {
     const { auth } = setup({ initial: '/' });
     await waitFor(() => expect(auth.getSnapshot().initialLoading).toBe(false));
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Guest kept' } });
@@ -314,10 +373,10 @@ describe('M4 owner listing/reopening and manual recovery', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Edit invitation' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Replace editor workspace?' }));
     fireEvent.click(dialog.getByRole('button', { name: 'Replace Workspace' }));
-    expect(screen.getByLabelText('Event Title').value).toBe('Submitted title');
-    expect(JSON.parse(sessionStorage.getItem(GUEST_DRAFT_KEY)).fields.title).toBe('Guest kept');
+    await waitFor(() => expect(screen.getByLabelText('Event Title').value).toBe('Submitted title'));
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Private changes' } });
-    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).not.toContain('Private changes');
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
   });
 
   it('manually recovers an ambiguous create only after selecting and confirming an owner record', async () => {
@@ -329,14 +388,15 @@ describe('M4 owner listing/reopening and manual recovery', () => {
       fireEvent.change(screen.getByLabelText(label), { target: { value } });
     }
     fireEvent.click(screen.getByRole('button', { name: 'Create Event' }));
-    fireEvent.click(await screen.findByRole('link', { name: 'Inspect My Invitations' }));
+    await screen.findByRole('button', { name: 'Check saved progress' });
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect invitations' }));
     fireEvent.click(await screen.findByRole('link', { name: 'Inspect for recovery' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Recover Selected Invitation' }));
-    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).not.toBeNull();
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
     fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Confirm Recovery' }));
     expect(screen.getByLabelText('Event Title').value).toBe('My uncertain draft');
     expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
-    expect(writes(fetcher)).toHaveLength(1);
+    expect(writes(fetcher)).toHaveLength(2);
   });
 });
 
@@ -420,10 +480,11 @@ describe('frozen published version', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Publish Updates' }));
     const dialog = within(await screen.findByRole('dialog'));
     fireEvent.click(dialog.getByRole('button', { name: 'Confirm Publish' }));
-    await screen.findByText(/Outcome is uncertain/);
+    await waitFor(() => expect(writes(fetcher).some(([url]) => url.endsWith('/revision-fence'))).toBe(true));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Publish Updates' }).disabled).toBe(false));
     expect(server.published.title).toBe('Submitted title');
-    expect(writes(fetcher)).toHaveLength(1);
-    expect(screen.getByRole('button', { name: 'Publish Updates' }).disabled).toBe(true);
+    expect(writes(fetcher)).toHaveLength(2);
+    expect(screen.getByRole('button', { name: 'Publish Updates' }).disabled).toBe(false);
   });
 });
 
@@ -452,17 +513,17 @@ describe('MT-04 refresh-safe editor routes', () => {
   });
 
   it('Edit from management uses /edit/:id and same-event navigation preserves unsaved fields and uncertain receipts', async () => {
-    const { fetcher } = setup({ override: { ['PUT /api/events/' + id]: () => { throw new TypeError('offline'); } } });
+    const { fetcher } = setup({ override: { ['PUT /api/events/' + id]: () => { throw new TypeError('offline'); }, ['POST /api/events/' + id + '/revision-fence']: () => { throw new TypeError('offline'); } } });
     await openEditor();
     expect(screen.getByTestId('route').textContent).toBe('/edit/' + id);
     fireEvent.change(screen.getByLabelText('Venue'), { target: { value: 'Keep this unsaved venue' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await screen.findByText(/Outcome is uncertain/);
+    await screen.findByRole('button', { name: 'Check saved progress' });
     fireEvent.click(screen.getByRole('button', { name: 'Visit management' }));
     await openEditor();
     expect(screen.getByLabelText('Venue').value).toBe('Keep this unsaved venue');
     expect(screen.getByRole('button', { name: 'Publish Event' }).disabled).toBe(true);
-    expect(writes(fetcher)).toHaveLength(1);
+    expect(writes(fetcher).filter(([url]) => !url.endsWith('/revision-fence'))).toHaveLength(1);
   });
 
   it('direct entry waits for authentication restoration before fetching the private draft', async () => {
@@ -535,18 +596,17 @@ describe('MT-04 refresh-safe editor routes', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Visit another editor' }));
     dialog = within(await screen.findByRole('dialog'));
     fireEvent.click(dialog.getByRole('button', { name: 'Replace Workspace' }));
-    expect(screen.getByLabelText('Event Title').value).toBe('Other private invitation');
+    await waitFor(() => expect(screen.getByLabelText('Event Title').value).toBe('Other private invitation'));
     expect(writes(fetcher)).toHaveLength(0);
     expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
   });
 
-  it('guest recovery cannot overwrite a selected saved invitation or receive its private edits', async () => {
+  it('legacy guest records are ignored and never receive private edits', async () => {
     sessionStorage.setItem(GUEST_DRAFT_KEY, JSON.stringify({ version: 1, fields: {
       eventType: '', title: 'Guest recovery', date: '', time: '', venue: '', message: '', language: 'en', theme: 'classic-rose',
     } }));
     setup({ initial: '/edit/' + id });
-    const dialog = within(await screen.findByRole('dialog', { name: 'Replace editor workspace?' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Replace Workspace' }));
+    await screen.findByRole('button', { name: 'Save Changes' });
     expect(screen.getByLabelText('Event Title').value).toBe('Submitted title');
     fireEvent.change(screen.getByLabelText('Venue'), { target: { value: 'Private venue' } });
     expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toContain('Guest recovery');
@@ -596,6 +656,68 @@ describe('MT-04 refresh-safe editor routes', () => {
   });
 });
 
+describe('M5-07 restored editor and resume discovery', () => {
+  const draftId = 'd'.repeat(64);
+  const progress = (overrides = {}) => ({ id: draftId, ownerId: owner.id, eventId: id,
+    fields: { ...editableFields(eventFixture()), title: 'Privately preserved progress' },
+    manualBaseline: { fields: editableFields(eventFixture()), contentTag: eventFixture().contentTag },
+    contentTag: `dr1:${draftId}:3:${'a'.repeat(64)}`, writeRevision: '3', saveIntent: null, ...overrides });
+
+  it.each(['refresh', 'restart', 'another session'])('restores acknowledged progress at the saved route after %s without activity or writes', async () => {
+    vi.spyOn(draftRecoveryApi, 'openEvent').mockResolvedValue({ data: progress() });
+    const { fetcher } = setup({ initial: '/edit/' + id });
+    await waitFor(() => expect(screen.getByLabelText('Event Title').value).toBe('Privately preserved progress'));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(writes(fetcher)).toHaveLength(0);
+    expect(fetcher.mock.calls.some(([url]) => url.endsWith('/activity'))).toBe(false);
+    expect(sessionStorage.length).toBe(0);
+  });
+
+  it('lists and resumes an incomplete never-saved invitation without a confirmation dialog', async () => {
+    vi.spyOn(draftRecoveryApi, 'list').mockResolvedValue({ data: { ownerId: owner.id, nextCursor: null,
+      items: [{ id: draftId, eventId: id, title: 'Incomplete design', manuallySaved: false, hasProgress: true }] } });
+    vi.spyOn(draftRecoveryApi, 'read').mockResolvedValue({ data: progress({ manualBaseline: null,
+      fields: { ...editableFields(eventFixture()), eventType: '', date: '', time: '', venue: '', title: 'Incomplete design' } }) });
+    const { fetcher } = setup({ initial: '/my-invitations' });
+    fireEvent.click(await screen.findByRole('link', { name: 'Resume invitation' }));
+    await waitFor(() => expect(screen.getByLabelText('Event Title').value).toBe('Incomplete design'));
+    expect(screen.getByTestId('route').textContent).toBe('/draft/' + draftId);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Create Event' })).toBeTruthy();
+    expect(fetcher.mock.calls.some(([url]) => url.includes('/api/events/' + id))).toBe(false);
+    expect(writes(fetcher)).toHaveLength(0);
+  });
+
+  it('genuine divergent progress has one content choice; Cancel adopts nothing', async () => {
+    vi.spyOn(draftRecoveryApi, 'openEvent').mockResolvedValue({ data: progress() });
+    const { fetcher } = setup({ initial: '/edit/' + id, event: eventFixture({ title: 'Other session saved' }, 1) });
+    const dialog = within(await screen.findByRole('dialog', { name: 'Choose your editing progress' }));
+    expect(dialog.getByText('Privately preserved progress')).toBeTruthy();
+    expect(dialog.getByText('Other session saved')).toBeTruthy();
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.getByTestId('route').textContent).toBe('/my-invitations'));
+    expect(writes(fetcher)).toHaveLength(0);
+  });
+
+  it('accepting divergent preserved fields keeps the authoritative saved snapshot separate', async () => {
+    vi.spyOn(draftRecoveryApi, 'openEvent').mockResolvedValue({ data: progress() });
+    const { fetcher } = setup({ initial: '/edit/' + id, event: eventFixture({ title: 'Other session saved' }, 1) });
+    fireEvent.click(await screen.findByRole('button', { name: 'Use preserved progress' }));
+    expect(screen.getByLabelText('Event Title').value).toBe('Privately preserved progress');
+    expect(screen.getByText(/You have unsaved changes/)).toBeTruthy();
+    expect(writes(fetcher)).toHaveLength(0);
+  });
+
+  it('rejects a resume list returned for another account', async () => {
+    vi.spyOn(draftRecoveryApi, 'list').mockResolvedValue({ data: { ownerId: 'other', nextCursor: null,
+      items: [{ id: draftId, title: 'Other private draft', manuallySaved: false, hasProgress: true }] } });
+    setup({ initial: '/my-invitations' });
+    await screen.findByRole('button', { name: 'Retry unfinished invitations' });
+    expect(screen.queryByText('Other private draft')).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Resume invitation' })).toBeNull();
+  });
+});
+
 describe('MT-04 saved-baseline reviews', () => {
   it('unchanged server version shows status without a modal and preserves unsaved local fields', async () => {
     const { fetcher } = setup({ initial: '/edit/' + id });
@@ -631,7 +753,7 @@ describe('MT-04 saved-baseline reviews', () => {
     server.event = eventFixture({ ...server.event, updatedAt: '2026-12-01T12:00:00.000Z' }, 1);
     fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
     let dialog = within(await screen.findByRole('dialog'));
-    expect(dialog.getByText('No saved invitation fields changed. Only the revision or saved/publication metadata changed.')).toBeTruthy();
+    expect(dialog.getByText('No saved invitation fields changed. Only saved-version or publication information changed.')).toBeTruthy();
     expect(dialog.queryByRole('table')).toBeNull();
     expect(dialog.getByText(/no field differences to display/)).toBeTruthy();
     fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
@@ -669,28 +791,6 @@ describe('MT-04 saved-baseline reviews', () => {
 
 
 describe('MT-04 uncertainty and stale recovery reads', () => {
-  it('identical-field uncertainty stays blocked until a newer revision is explicitly accepted', async () => {
-    const { server, fetcher } = setup({ initial: '/edit/' + id, override: {
-      ['PUT /api/events/' + id]: () => { throw new TypeError('Unknown save outcome'); },
-    } });
-    await screen.findByLabelText('Event Title');
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await screen.findByText(/Outcome is uncertain/);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    let dialog = within(await screen.findByRole('dialog'));
-    expect(dialog.getByText(/timed-out request may still finish/)).toBeTruthy();
-    expect(dialog.queryByRole('table')).toBeNull();
-    expect(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }).disabled).toBe(true);
-    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
-    server.event = eventFixture({}, 1);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    dialog = within(await screen.findByRole('dialog'));
-    expect(screen.getByRole('button', { name: 'Publish Event' }).disabled).toBe(true);
-    expect(dialog.queryByRole('table')).toBeNull();
-    fireEvent.click(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    expect(screen.getByRole('button', { name: 'Publish Event' }).disabled).toBe(false);
-    expect(writes(fetcher)).toHaveLength(1);
-  });
 
   it('a delayed recovery read cannot open a review after account switching', async () => {
     let finish;
@@ -710,210 +810,5 @@ describe('MT-04 uncertainty and stale recovery reads', () => {
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(screen.queryByText('Saved version is current')).toBeNull();
     expect(screen.queryByLabelText('Event Title')).toBeNull();
-  });
-});
-
-
-describe('MT11 explicit revision-fence recovery', () => {
-  const savePath = 'PUT /api/events/' + id;
-  const fencePath = 'POST /api/events/' + id + '/revision-fence';
-
-  async function uncertain({ override = {}, event = eventFixture() } = {}) {
-    const handlers = { [savePath]: () => { throw new TypeError('Save outcome unknown'); }, ...override };
-    const environment = setup({ initial: '/edit/' + id, event, override: handlers });
-    await screen.findByLabelText('Event Title');
-    fireEvent.change(screen.getByLabelText('Venue'), { target: { value: 'Local unsaved venue' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await screen.findByText(/Outcome is uncertain/);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    const dialog = within(await screen.findByRole('dialog'));
-    return { ...environment, dialog, handlers };
-  }
-
-  function confirmFence(dialog) {
-    fireEvent.click(dialog.getByRole('button', { name: 'Fence Pending Write' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Confirm Recovery Fence' }));
-  }
-
-  const fences = fetcher => writes(fetcher).filter(([url]) => url.endsWith('/revision-fence'));
-
-  it('fences explicitly, requires baseline acceptance, preserves edits and requires a separate manual Save', async () => {
-    const { dialog, server, fetcher, handlers } = await uncertain({ event: eventFixture({ status: 'published', slug: 'stable-link' }) });
-    const old = server.event;
-    expect(fences(fetcher)).toHaveLength(0);
-    confirmFence(dialog);
-    const completed = within(await screen.findByRole('dialog'));
-    await completed.findByText(/Older-version writes are fenced/);
-    expect(fences(fetcher)).toHaveLength(1);
-    expect(JSON.parse(fences(fetcher)[0][1].body)).toEqual({ expectedContentTag: old.contentTag });
-    expect(fences(fetcher)[0][1].credentials).toBe('include');
-    expect(fences(fetcher)[0][1].headers['X-CSRF-Token']).toBeTruthy();
-    expect(server.event.venue).toBe('Garden');
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    expect(screen.getByLabelText('Venue').value).toBe('Local unsaved venue');
-    fireEvent.click(completed.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(false);
-    expect(writes(fetcher)).toHaveLength(2);
-    delete handlers[savePath];
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await waitFor(() => expect(server.event.venue).toBe('Local unsaved venue'));
-    expect(server.published.venue).toBe('Garden');
-    expect(writes(fetcher)).toHaveLength(3);
-    expect(writes(fetcher).some(([url]) => url.endsWith('/publish'))).toBe(false);
-  });
-
-  it('Cancel before confirmation sends no fence and adopts no baseline', async () => {
-    const { dialog, fetcher } = await uncertain();
-    fireEvent.click(dialog.getByRole('button', { name: 'Fence Pending Write' }));
-    expect(dialog.getByText(/does not save or publish your current edits/)).toBeTruthy();
-    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
-    expect(fences(fetcher)).toHaveLength(0);
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    expect(screen.getByLabelText('Venue').value).toBe('Local unsaved venue');
-  });
-
-  it('keeps the original uncertainty after a lost fence response and resolves only through explicit advanced-version acceptance', async () => {
-    const { dialog, fetcher } = await uncertain({ override: {
-      [fencePath]: (options, server) => {
-        server.event = eventFixture({ ...server.event }, Number(server.event.writeRevision) + 1);
-        throw new TypeError('Response lost');
-      },
-    } });
-    confirmFence(dialog);
-    await screen.findByText(/Recovery outcome requires review/);
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    expect(fences(fetcher)).toHaveLength(1);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    const review = within(await screen.findByRole('dialog'));
-    fireEvent.click(review.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(false);
-    expect(fences(fetcher)).toHaveLength(1);
-    expect(screen.getByLabelText('Venue').value).toBe('Local unsaved venue');
-  });
-
-  it('does not auto-retry a conflicting fence or accept another mutation silently', async () => {
-    const { dialog, fetcher } = await uncertain({ override: {
-      [fencePath]: (options, server) => {
-        server.event = eventFixture({ ...server.event, title: 'Other saved version' }, 1);
-        return response({ message: 'Conflict' }, 409);
-      },
-    } });
-    confirmFence(dialog);
-    await screen.findByText(/no recovery request was retried/);
-    expect(fences(fetcher)).toHaveLength(1);
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    const review = within(await screen.findByRole('dialog'));
-    expect(review.queryByRole('button', { name: 'Fence Pending Write' })).toBeNull();
-    expect(review.getAllByText('Other saved version').length).toBeGreaterThan(0);
-  });
-
-  it.each(['owner', 'event', 'revision', 'revision-type', 'tag', 'fields', 'publication', 'timestamp', 'false-envelope'])('rejects an unverified fence response: %s', async invalid => {
-    const { dialog } = await uncertain({ override: {
-      [fencePath]: (options, server) => {
-        let event = eventFixture({ ...server.event }, 1);
-        if (invalid === 'owner') event = eventFixture({ ...event, owner: 'wrong-owner' }, 1);
-        if (invalid === 'event') event = eventFixture({ ...event, _id: '1123456789abcdef01234567' }, 1);
-        if (invalid === 'revision') event = eventFixture({ ...event }, 2);
-        if (invalid === 'revision-type') event = { ...event, writeRevision: 1 };
-        if (invalid === 'tag') event = { ...event, contentTag: server.event.contentTag };
-        if (invalid === 'fields') event = eventFixture({ ...event, venue: 'Changed by fence' }, 1);
-        if (invalid === 'publication') event = eventFixture({ ...event, publication: { ...event.publication, hasUnpublishedChanges: true } }, 1);
-        if (invalid === 'timestamp') event = eventFixture({ ...event, updatedAt: '2026-12-03T01:00:00.000Z' }, 1);
-        return response({ success: invalid !== 'false-envelope', data: event });
-      },
-    } });
-    confirmFence(dialog);
-    await screen.findByText(/Recovery outcome requires review/);
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    expect(screen.getByLabelText('Venue').value).toBe('Local unsaved venue');
-  });
-
-  it('allows only one overlapping fence; closing a pending review cannot clear uncertainty or reopen it on completion', async () => {
-    let finish;
-    const pending = new Promise(resolve => { finish = resolve; });
-    const { dialog, fetcher, server } = await uncertain({ override: { [fencePath]: () => pending } });
-    fireEvent.click(dialog.getByRole('button', { name: 'Fence Pending Write' }));
-    const confirm = dialog.getByRole('button', { name: 'Confirm Recovery Fence' });
-    fireEvent.click(confirm);
-    fireEvent.click(confirm);
-    await waitFor(() => expect(fences(fetcher)).toHaveLength(1));
-    expect(screen.getByRole('button', { name: 'Check Saved Version' }).disabled).toBe(true);
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Cancel' }));
-    server.event = eventFixture({ ...server.event }, 1);
-    await act(async () => finish(response({ data: server.event })));
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    expect(screen.getByLabelText('Venue').value).toBe('Local unsaved venue');
-    expect(fences(fetcher)).toHaveLength(1);
-  });
-
-  it('a response completing after account switching cannot expose or accept the previous account baseline', async () => {
-    let finish;
-    const pending = new Promise(resolve => { finish = resolve; });
-    const { dialog, server, auth } = await uncertain({ override: { [fencePath]: () => pending } });
-    confirmFence(dialog);
-    server.user = { id: 'owner-b', name: 'Owner B', email: 'b@example.test' };
-    await act(async () => auth.restore());
-    await screen.findByText('Invitation not found or unavailable to this account.');
-    await act(async () => finish(response({ data: eventFixture({ ...server.event }, 1) })));
-    expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.queryByLabelText('Venue')).toBeNull();
-  });
-});
-
-
-describe('MT11 legacy and unsuccessful fence recovery', () => {
-  it('can recover an owned legacy draft with a missing revision without saving its current edits', async () => {
-    const event = eventFixture();
-    event.writeRevision = null;
-    event.contentTag = event.contentTag.replace(':0:', ':missing:');
-    const { fetcher, server } = setup({ initial: '/edit/' + id, event, override: {
-      ['PUT /api/events/' + id]: () => { throw new TypeError('Offline'); },
-    } });
-    await screen.findByLabelText('Event Title');
-    fireEvent.change(screen.getByLabelText('Venue'), { target: { value: 'Legacy unsaved' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await screen.findByText(/Outcome is uncertain/);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    let dialog = within(await screen.findByRole('dialog'));
-    fireEvent.click(dialog.getByRole('button', { name: 'Fence Pending Write' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Confirm Recovery Fence' }));
-    await screen.findByText(/Older-version writes are fenced/);
-    dialog = within(screen.getByRole('dialog'));
-    expect(server.event.writeRevision).toBe('1');
-    fireEvent.click(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
-    expect(screen.getByLabelText('Venue').value).toBe('Legacy unsaved');
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(false);
-    expect(writes(fetcher)).toHaveLength(2);
-  });
-
-  it('a fence that never reached the server stays uncertain; a subsequent fence requires a fresh Check and explicit confirmation', async () => {
-    const fencePath = 'POST /api/events/' + id + '/revision-fence';
-    const handlers = {
-      ['PUT /api/events/' + id]: () => { throw new TypeError('Offline save'); },
-      [fencePath]: () => { throw new TypeError('Offline fence'); },
-    };
-    const { server, fetcher } = setup({ initial: '/edit/' + id, override: handlers });
-    await screen.findByLabelText('Event Title');
-    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
-    await screen.findByText(/Outcome is uncertain/);
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    let dialog = within(await screen.findByRole('dialog'));
-    fireEvent.click(dialog.getByRole('button', { name: 'Fence Pending Write' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Confirm Recovery Fence' }));
-    await screen.findByText(/Recovery outcome requires review/);
-    expect(server.event.writeRevision).toBe('0');
-    expect(writes(fetcher)).toHaveLength(2);
-    expect(screen.getByRole('button', { name: 'Save Changes' }).disabled).toBe(true);
-    delete handlers[fencePath];
-    fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    dialog = within(await screen.findByRole('dialog'));
-    expect(writes(fetcher)).toHaveLength(2);
-    fireEvent.click(dialog.getByRole('button', { name: 'Fence Pending Write' }));
-    fireEvent.click(dialog.getByRole('button', { name: 'Confirm Recovery Fence' }));
-    await screen.findByText(/Older-version writes are fenced/);
-    expect(writes(fetcher)).toHaveLength(3);
-    expect(server.event.writeRevision).toBe('1');
   });
 });

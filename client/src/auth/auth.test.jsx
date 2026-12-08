@@ -23,7 +23,50 @@ function Probe() {
 }
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
+describe('explicit foreground session activity', () => {
+  it('throttles activity, shares its pending request and never renews on session restoration', async () => {
+    const { fetcher, store } = setup();
+    fetcher.mockResolvedValue(response(session()));
+    await store.initialize();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const pending = deferred();
+    fetcher.mockReturnValueOnce(pending.promise);
+    const first = store.activity();
+    expect(store.activity()).toBe(first);
+    await act(async () => pending.resolve(response({ success: true })));
+    await first;
+    await store.activity();
+    expect(fetcher).toHaveBeenCalledTimes(2);
+    expect(fetcher.mock.calls[1][0]).toContain('/api/auth/activity');
+    expect(fetcher.mock.calls[1][1].headers['X-CSRF-Token']).toBe('session-token');
+  });
+  it('cannot adopt an old activity response into a different account', async () => {
+    const { fetcher, store } = setup();
+    fetcher.mockResolvedValue(response(session()));
+    await store.initialize();
+    const pending = deferred();
+    fetcher.mockReturnValueOnce(pending.promise);
+    const activity = store.activity().catch(error => error);
+    await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(2));
+    fetcher.mockResolvedValue(response({ user: { ...user, id: 'b' }, csrfToken: 'new' }));
+    await store.login({});
+    pending.resolve(response({ success: true }));
+    expect((await activity).kind).toBe('stale');
+    expect(store.getSnapshot().user.id).toBe('b');
+  });
+});
+
 describe('authentication state and provider', () => {
+  it.each([401, 403])('expired/invalid logout (%s) releases pending UI state after transport invalidation', async status => {
+    const { fetcher, store } = setup();
+    fetcher.mockResolvedValueOnce(response(session())).mockResolvedValueOnce(response({
+      message: status === 403 ? 'Invalid or inactive account' : 'Authentication required',
+    }, status));
+    await store.initialize();
+    await expect(store.logout()).rejects.toMatchObject({ status });
+    expect(store.getSnapshot()).toMatchObject({ user: null, pending: null, initialLoading: false });
+  });
+
   it('restores the safe user once under Strict Mode, with initial loading', async () => {
     const { fetcher, store } = setup();
     const pending = deferred();

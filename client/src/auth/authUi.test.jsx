@@ -1,4 +1,5 @@
 import { eventFixture } from '../testSupport/eventFixture';
+import { draftProtocolMock } from '../testSupport/draftProtocolMock';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -9,7 +10,6 @@ import { createAuthStore } from './authStore';
 import { createAuthApi } from '../api/authApi';
 import { transport } from '../api/request';
 import { safeReturnTo } from './authUi';
-import { GUEST_DRAFT_KEY } from '../features/invitation-editor/guestDraftStorage';
 
 const customer = { id: 'owner-a', name: 'Customer A', email: 'a@example.test' };
 const eventId = '0123456789abcdef01234567';
@@ -36,7 +36,7 @@ function RouteProbe() {
 }
 function setup({ initial = '/', user = null, handlers = {} } = {}) {
   const server = { user };
-  const fetcher = vi.fn(async (url, options) => {
+  const handle = async (url, options) => {
     const path = new URL(url, 'http://test.local').pathname;
     const handler = handlers[`${options.method} ${path}`];
     if (handler) return handler(options, server);
@@ -49,7 +49,10 @@ function setup({ initial = '/', user = null, handlers = {} } = {}) {
     if (path.endsWith('/publish')) return response({ data: { ...invitation, status: 'published' } });
     if (path === `/api/events/${eventId}`) return response({ data: invitation });
     throw new Error(`Unmocked request: ${options.method} ${path}`);
-  });
+  };
+  const protocol = draftProtocolMock({ owner: () => customer.id, eventId, dispatch: handle, getEvent: () => invitation });
+  const fetcher = vi.fn(async (url, options) => await protocol.handle(url, options) ?? handle(url, options));
+  fetcher.eventWrites = protocol.eventWrites;
   vi.stubGlobal('fetch', fetcher);
   const store = createAuthStore(createAuthApi(transport), transport);
   const rendered = render(<StrictMode><MemoryRouter initialEntries={[initial]}><AuthProvider store={store}><App /><RouteProbe /></AuthProvider></MemoryRouter></StrictMode>);
@@ -72,7 +75,7 @@ function fillAuth(container = screen, signup = false) {
   fireEvent.change(container.getByLabelText('Password'), { target: { value: 'test-password-only' } });
 }
 function authPosts(fetcher, endpoint = 'login') { return fetcher.mock.calls.filter(([url, options]) => url.includes(`/api/auth/${endpoint}`) && options.method === 'POST'); }
-function eventWrites(fetcher) { return fetcher.mock.calls.filter(([url, options]) => url.includes('/api/events') && ['POST', 'PUT'].includes(options.method)); }
+function eventWrites(fetcher) { return [...fetcher.mock.calls, ...fetcher.eventWrites].filter(([url, options]) => url.includes('/api/events') && ['POST', 'PUT'].includes(options.method)); }
 async function openEditorModal(store) {
   await ready(store); edit();
   const trigger = screen.getByRole('button', { name: 'Create Event' });
@@ -231,32 +234,25 @@ describe('M2 modal and guest continuation', () => {
     expect(dialog.getByLabelText('البريد الإلكتروني')).toBe(document.activeElement);
     fireEvent.keyDown(document.activeElement, { key: 'Escape' }); assertEdits();
   });
-  it('an expired create opens authentication and requires another explicit save', async () => {
+  it('an expired create clears private fields and never replays Save after authentication', async () => {
     let writes = 0;
-    const { store, fetcher } = setup({ user: customer, handlers: { 'POST /api/events': () => ++writes === 1 ? response({}, 401) : response({ data: invitation }, 201) } });
+    const { store, fetcher } = setup({ user: customer, handlers: { 'POST /api/events': options => ++writes === 1 ? response({}, 401) : response({ data: { ...invitation, ...JSON.parse(options.body) } }, 201) } });
     await ready(store); edit(); fireEvent.click(screen.getByRole('button', { name: 'Create Event' }));
     const dialog = within(await screen.findByRole('dialog')); fillAuth(dialog);
     fireEvent.click(dialog.getByRole('button', { name: 'Log in', exact: true }));
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull()); assertEdits();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(screen.getByLabelText('Event Title').value).toBe('');
     expect(eventWrites(fetcher)).toHaveLength(1);
+    edit();
     fireEvent.click(screen.getByRole('button', { name: 'Create Event' }));
     await waitFor(() => expect(eventWrites(fetcher)).toHaveLength(2));
   });
-  it('persists only approved guest content, never authentication credentials', async () => {
+  it('persists neither guest fields nor authentication credentials', async () => {
     const storage = vi.spyOn(Storage.prototype, 'setItem');
     const { store } = setup(); const { dialog } = await openEditorModal(store); fillAuth(dialog);
     fireEvent.click(dialog.getByRole('button', { name: 'Log in', exact: true }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
-    expect(storage).toHaveBeenCalled();
-    for (const [key, serialized] of storage.mock.calls) {
-      expect(key).toBe(GUEST_DRAFT_KEY);
-      const record = JSON.parse(serialized);
-      expect(Object.keys(record).sort()).toEqual(['fields', 'version']);
-      expect(Object.keys(record.fields).sort()).toEqual(['date', 'eventType', 'language', 'message', 'theme', 'time', 'title', 'venue']);
-      expect(serialized).not.toContain('test-password-only');
-      expect(serialized).not.toContain('rotated');
-      expect(serialized).not.toContain('owner-a');
-    }
+    expect(storage).not.toHaveBeenCalled();
   });
   it('dismissed pending authentication cannot navigate away from a later page', async () => {
     const pending = deferred();
@@ -305,9 +301,11 @@ describe('M2 logout and private views', () => {
     await waitFor(() => expect(screen.getByTestId('route').textContent).toBe('/'));
     expect(screen.getByLabelText('Event Title').value).toBe(''); expect(screen.queryByText('RSVP Responses')).toBeNull();
   });
-  it('logout preserves a guest-origin unsaved invitation', async () => {
+  it('logout clears an authenticated unsaved invitation before first Save', async () => {
     const { store } = setup({ user: customer }); await ready(store); edit();
-    fireEvent.click(screen.getByRole('button', { name: 'Log out' })); await screen.findByText('You are logged out.'); assertEdits();
+    fireEvent.click(screen.getByRole('button', { name: 'Log out' })); await screen.findByText('You are logged out.');
+    expect(screen.getByLabelText('Event Title').value).toBe('');
+    expect(screen.getByLabelText('Venue').value).toBe('');
   });
   it.each([200, 401])('ignores late save response (%s) after successful logout', async status => {
     const pending = deferred();
@@ -316,13 +314,14 @@ describe('M2 logout and private views', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Log out' })); await screen.findByText('You are logged out.');
     await act(async () => pending.resolve(response({ data: invitation }, status)));
     expect(screen.queryByRole('dialog')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Save Changes' })).toBeNull(); assertEdits();
+    expect(screen.queryByRole('button', { name: 'Save Changes' })).toBeNull();
+    expect(screen.getByLabelText('Event Title').value).toBe('');
   });
   it('hides account-bound fields from another signed-in account after expiry', async () => {
     let writes = 0;
     const other = { id: 'owner-b', name: 'Customer B', email: 'b@example.test' };
     const { store } = setup({ user: customer, handlers: {
-      'POST /api/events': () => response({ data: invitation }),
+      'POST /api/events': options => response({ data: { ...invitation, ...JSON.parse(options.body) } }),
       [`PUT /api/events/${eventId}`]: () => { writes++; return response({}, 401); },
       'POST /api/auth/login': () => response({ user: other, csrfToken: 'other-session' }),
     } });

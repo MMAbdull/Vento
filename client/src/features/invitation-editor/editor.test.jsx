@@ -1,4 +1,5 @@
 import { eventFixture } from '../../testSupport/eventFixture';
+import { draftProtocolMock } from '../../testSupport/draftProtocolMock';
 import { StrictMode } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -37,14 +38,17 @@ afterEach(() => {
 });
 
 function setup({ authenticated = false, save } = {}) {
-  const fetcher = vi.fn(async (url, options) => {
+  const handle = async (url, options) => {
     if (url.endsWith('/me')) return authenticated ? response({ user, csrfToken: 'session' }) : response({}, 401);
     if (url.endsWith('/csrf')) return response({ csrfToken: 'bootstrap' });
     if (url.endsWith('/login') || url.endsWith('/register')) return response({ user, csrfToken: 'rotated' });
     if (url.endsWith('/logout')) return response({ success: true });
     if (url.includes('/api/events')) return save ? save(options) : response({ data: savedEvent }, 201);
     throw new Error('Unexpected test request');
-  });
+  };
+  const protocol = draftProtocolMock({ owner: () => user.id, eventId: savedEvent._id, dispatch: handle });
+  const fetcher = vi.fn(async (url, options) => await protocol.handle(url, options) ?? handle(url, options));
+  fetcher.eventWrites = protocol.eventWrites;
   vi.stubGlobal('fetch', fetcher);
   const store = createAuthStore(createAuthApi(transport), transport);
   const view = render(
@@ -64,7 +68,7 @@ function fillInvitation() {
 }
 
 function eventCalls(fetcher) {
-  return fetcher.mock.calls.filter(([url]) => url.includes('/api/events'));
+  return [...fetcher.mock.calls.filter(([url, options]) => url.includes('/api/events') && options.method !== 'GET'), ...fetcher.eventWrites];
 }
 
 function loginInDialog() {
@@ -117,7 +121,7 @@ describe('M3 guest editor and pure preview', () => {
     expect(fetcher.mock.calls[0][0]).toContain('/api/events/slug/public');
   });
 
-  it('recovers the same tab draft across a new application mount', async () => {
+  it('loses temporary guest fields across a new application mount', async () => {
     const first = setup();
     await ready(first.store);
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Recovered guest' } });
@@ -125,18 +129,18 @@ describe('M3 guest editor and pure preview', () => {
     first.unmount();
     const second = setup();
     await ready(second.store);
-    expect(screen.getByLabelText('Event Title').value).toBe('Recovered guest');
-    expect(screen.getByRole('region', { name: 'Invitation preview' }).getAttribute('dir')).toBe('rtl');
+    expect(screen.getByLabelText('Event Title').value).toBe('');
+    expect(screen.getByRole('region', { name: 'Invitation preview' }).getAttribute('dir')).toBe('ltr');
     expect(eventCalls(second.fetcher)).toHaveLength(0);
   });
 
-  it('Strict Mode initialization reads recovery but never writes/removes it', async () => {
+  it('Strict Mode ignores legacy recovery and never writes/removes it', async () => {
     sessionStorage.setItem(GUEST_DRAFT_KEY, JSON.stringify({ version: 1, fields: { ...emptyFields(), title: 'Recovered' } }));
     const write = vi.spyOn(Storage.prototype, 'setItem');
     const remove = vi.spyOn(Storage.prototype, 'removeItem');
     const { store } = setup();
     await ready(store);
-    expect(screen.getByLabelText('Event Title').value).toBe('Recovered');
+    expect(screen.getByLabelText('Event Title').value).toBe('');
     expect(write).not.toHaveBeenCalled();
     expect(remove).not.toHaveBeenCalled();
   });
@@ -146,10 +150,10 @@ describe('M3 guest editor and pure preview', () => {
     const { store } = setup();
     await ready(store);
     expect(screen.getByLabelText('Event Title').value).toBe('');
-    expect(screen.getByText(/recovery is unavailable/)).toBeTruthy();
+    expect(screen.getByText(/Guest designs are temporary/)).toBeTruthy();
     expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBe(raw);
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Replacement guest' } });
-    expect(JSON.parse(sessionStorage.getItem(GUEST_DRAFT_KEY)).fields.title).toBe('Replacement guest');
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBe(raw);
   });
 
   it('denied storage access preserves in-memory editing and preview', async () => {
@@ -159,7 +163,7 @@ describe('M3 guest editor and pure preview', () => {
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Memory only' } });
     expect(screen.getByLabelText('Event Title').value).toBe('Memory only');
     expect(screen.getByRole('heading', { name: 'Memory only' })).toBeTruthy();
-    expect(screen.getByText(/recovery is unavailable/)).toBeTruthy();
+    expect(screen.getByText(/Guest designs are temporary/)).toBeTruthy();
   });
 
   it('quota errors preserve newer in-memory fields', async () => {
@@ -168,7 +172,7 @@ describe('M3 guest editor and pure preview', () => {
     await ready(store);
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Kept despite quota' } });
     expect(screen.getByRole('heading', { name: 'Kept despite quota' })).toBeTruthy();
-    expect(screen.getByText(/recovery is unavailable/)).toBeTruthy();
+    expect(screen.getByText(/Guest designs are temporary/)).toBeTruthy();
   });
 
   it.each(['Log in', 'Sign up'])('optional %s opens a dismissible modal over the exact same editor', async label => {
@@ -183,7 +187,7 @@ describe('M3 guest editor and pure preview', () => {
     expect(eventCalls(fetcher)).toHaveLength(0);
   });
 
-  it('authentication never clears recovery or replays a save', async () => {
+  it('authentication preserves in-memory design without browser persistence or Save replay', async () => {
     const { store, fetcher } = setup();
     await ready(store);
     fillInvitation();
@@ -192,14 +196,14 @@ describe('M3 guest editor and pure preview', () => {
     loginInDialog();
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(screen.getByLabelText('Event Title').value).toBe('Submitted title');
-    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toContain('Submitted title');
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
     expect(remove).not.toHaveBeenCalled();
     expect(eventCalls(fetcher)).toHaveLength(0);
   });
 });
 
 describe('M3 explicit ownership transition', () => {
-  it('clears recovery only after confirmed first save, preserves edits made in flight and excludes private edits', async () => {
+  it('keeps newer edits in memory through first save without browser persistence', async () => {
     let finish;
     const pending = new Promise(resolve => { finish = resolve; });
     const { store, fetcher } = setup({ authenticated: true, save: () => pending });
@@ -210,12 +214,12 @@ describe('M3 explicit ownership transition', () => {
     await waitFor(() => expect(eventCalls(fetcher)).toHaveLength(1));
     expect(remove).not.toHaveBeenCalled();
     fireEvent.change(screen.getByLabelText('Event Title'), { target: { value: 'Newer title' } });
-    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toContain('Newer title');
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
     await act(async () => finish(response({ data: savedEvent }, 201)));
     expect(screen.getByRole('button', { name: 'Save Changes' })).toBeTruthy();
     expect(screen.getByLabelText('Event Title').value).toBe('Newer title');
     expect(screen.getByRole('heading', { name: 'Newer title' })).toBeTruthy();
-    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
     expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
     const writes = vi.spyOn(Storage.prototype, 'setItem');
     fireEvent.change(screen.getByLabelText('Venue'), { target: { value: 'Private venue' } });
@@ -225,10 +229,10 @@ describe('M3 explicit ownership transition', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
     await waitFor(() => expect(eventCalls(fetcher)).toHaveLength(2));
     expect(JSON.parse(eventCalls(fetcher)[1][1].body)).toMatchObject({ title: 'Newer title', venue: 'Private venue' });
-    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove).not.toHaveBeenCalled();
   });
 
-  it.each([400, 503, 'network', 'malformed', 'false-envelope'])('failed/ambiguous save (%s) retains fields and recovery without automatic retries', async failure => {
+  it.each([400, 503, 'network', 'malformed', 'false-envelope'])('failed/ambiguous save (%s) retains fields after bounded verification without browser persistence', async failure => {
     const { store, fetcher } = setup({ authenticated: true, save: () => {
       if (failure === 'network') throw new TypeError('offline');
       if (failure === 'malformed') return response({ data: {} });
@@ -239,12 +243,13 @@ describe('M3 explicit ownership transition', () => {
     fillInvitation();
     const remove = vi.spyOn(Storage.prototype, 'removeItem');
     fireEvent.click(screen.getByRole('button', { name: 'Create Event' }));
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Create Event' }).disabled).toBe(failure !== 400));
-    if (failure !== 400) expect(screen.getByText(/Outcome is uncertain/)).toBeTruthy();
+    if (failure !== 400) await screen.findByRole('button', { name: 'Check saved progress' });
+    else await screen.findByText('Rejected');
+    expect(screen.getByRole('button', { name: 'Create Event' }).disabled).toBe(false);
     expect(screen.getByLabelText('Event Title').value).toBe('Submitted title');
-    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toContain('Submitted title');
+    expect(sessionStorage.getItem(GUEST_DRAFT_KEY)).toBeNull();
     expect(remove).not.toHaveBeenCalled();
-    expect(eventCalls(fetcher)).toHaveLength(1);
+    expect(eventCalls(fetcher)).toHaveLength(failure === 400 ? 1 : 2);
   });
 
   it('a later storage record never overwrites the current guest workspace during auth transitions', async () => {

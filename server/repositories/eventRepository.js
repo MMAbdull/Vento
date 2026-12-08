@@ -17,9 +17,10 @@ async function validateFields(raw, fields) {
   }
 }
 
-async function createEvent(fields) {
+async function createEvent(fields, reservedId) {
   const now = new Date();
-  const candidate = new Event({ ...fields, writeRevision: 0n, contentModelVersion: 2, publishedSnapshot: null, draftSavedAt: now });
+  const candidate = new Event({ ...fields, ...(reservedId ? { _id: new ObjectId(reservedId) } : {}),
+    writeRevision: 0n, contentModelVersion: 2, publishedSnapshot: null, draftSavedAt: now });
   try { await candidate.validate(); } catch { throw new EventError('Invitation fields are invalid'); }
   const raw = candidate.toObject();
   raw.writeRevision = Long.ZERO;

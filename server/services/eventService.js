@@ -3,7 +3,7 @@ const generateSlug = require('../utils/generateSlug');
 const { EventError, checkTag, eventDTO, revision } = require('../utils/eventVersion');
 
 const { isLegacy, publishedContent, sameContent, contentFields, publicationInfo } = require('../utils/eventContent');
-const { Long } = require('mongoose').mongo;
+const { Long, ObjectId } = require('mongoose').mongo;
 
 async function fenceOwnedEvent(id, owner, expected) {
   const raw = await owned(id, owner);
@@ -31,6 +31,15 @@ async function owned(id, owner) {
 
 async function createEvent(fields) {
   return eventDTO(await repository.createEvent(fields));
+}
+
+async function prepareSaveFields(fields, owner) {
+  return repository.validateFields({ owner: new ObjectId(owner) }, fields);
+}
+
+async function createReservedEvent(fields, id) {
+  validateId(id);
+  return eventDTO(await repository.createEvent(fields, id));
 }
 
 async function findOwnedEventById(id, owner) {
@@ -106,4 +115,4 @@ async function listOwnedEvents(owner, query) {
   }), nextCursor };
 }
 
-module.exports = { createEvent, findOwnedEventById, canAccessOwnedEvent, findEventBySlug, updateOwnedEvent, publishOwnedEvent, listOwnedEvents, fenceOwnedEvent };
+module.exports = { createEvent, createReservedEvent, prepareSaveFields, findOwnedEventById, canAccessOwnedEvent, findEventBySlug, updateOwnedEvent, publishOwnedEvent, listOwnedEvents, fenceOwnedEvent };

@@ -6,7 +6,75 @@ import { createRSVP, getRSVPsByEvent } from './rsvpApi';
 import { createEvent, getEventById, getEventBySlug, updateEvent, publishEvent } from './eventApi';
 
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
-afterEach(() => { vi.unstubAllGlobals(); transport.reset(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); transport.reset(); });
+
+describe('opt-in request interruption', () => {
+  it('times out a stalled fetch without replay and ignores its late authentication response', async () => {
+    vi.useFakeTimers();
+    let finish;
+    const fetcher = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+    const client = createTransport({ fetcher });
+    const invalidate = vi.fn();
+    client.subscribe(invalidate);
+    const pending = client.request('/save', { method: 'PUT', protected: true, timeoutMs: 100 });
+    const assertion = expect(pending).rejects.toMatchObject({ kind: 'timeout' });
+    await vi.advanceTimersByTimeAsync(100);
+    await assertion;
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(true);
+    finish(response({}, 401));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(invalidate).not.toHaveBeenCalled();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports abort as uncertainty even when fetch ignores cancellation', async () => {
+    const controller = new AbortController();
+    const fetcher = vi.fn(() => new Promise(() => {}));
+    const client = createTransport({ fetcher });
+    const pending = client.request('/save', { method: 'PUT', signal: controller.signal });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ kind: 'aborted' });
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it('never dispatches an already aborted request', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const fetcher = vi.fn();
+    await expect(createTransport({ fetcher }).request('/save', { signal: controller.signal })).rejects.toMatchObject({ kind: 'aborted' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('does not cancel another caller sharing CSRF bootstrap or send the aborted mutation later', async () => {
+    let bootstrap;
+    const fetcher = vi.fn().mockImplementationOnce(() => new Promise(resolve => { bootstrap = resolve; }))
+      .mockResolvedValue(response({ success: true }));
+    const client = createTransport({ fetcher });
+    const controller = new AbortController();
+    const canceled = client.request('/canceled', { method: 'PUT', csrf: true, signal: controller.signal });
+    const surviving = client.request('/surviving', { method: 'PUT', csrf: true });
+    controller.abort();
+    await expect(canceled).rejects.toMatchObject({ kind: 'aborted' });
+    bootstrap(response({ csrfToken: 'shared' }));
+    await surviving;
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual(['/api/auth/csrf', '/surviving']);
+  });
+
+  it('cleans up an unused deadline after success', async () => {
+    vi.useFakeTimers();
+    const fetcher = vi.fn().mockResolvedValue(response({ success: true }));
+    await createTransport({ fetcher }).request('/read', { timeoutMs: 100 });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(fetcher.mock.calls[0][1].signal.aborted).toBe(false);
+  });
+
+  it.each([0, -1, NaN, Infinity])('rejects invalid deadline %s before dispatch', async timeoutMs => {
+    const fetcher = vi.fn();
+    await expect(createTransport({ fetcher }).request('/read', { timeoutMs })).rejects.toMatchObject({ kind: 'validation' });
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+});
 
 describe('shared API transport', () => {
   it('coalesces CSRF acquisition and sends credentialed JSON mutations with empty bodies', async () => {

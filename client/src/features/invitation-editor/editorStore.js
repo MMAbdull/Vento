@@ -1,157 +1,171 @@
 import { ApiError } from '../../api/request';
-import { createGuestDraftStorage, emptyFields } from './guestDraftStorage';
+import { emptyFields } from './guestDraftStorage';
 import { savedSnapshot, versionAdvanced } from '../invitation-management/compareInvitationFields';
+import { createEditorWriteCoordinator } from './editorWriteCoordinator';
 
-function guestWorkspace(fields = emptyFields(), storageIssue = null) {
+function guestWorkspace(fields = emptyFields()) {
   return {
-    fields, ownership: null, confirmedSaved: null, revision: 0, savedRevision: null,
-    workspaceKey: {}, storageIssue, cleanupProof: null, operation: { pending: null, uncertain: null, error: '' },
+    fields, ownership: null, draftOwnerId: null, confirmedSaved: null, revision: 0, savedRevision: null,
+    workspaceKey: {}, operation: { pending: null, uncertain: null, error: '' },
   };
 }
 
-export function createEditorStore({ storage = createGuestDraftStorage(), initialWorkspace } = {}) {
-  const recovered = initialWorkspace ? null : storage.read();
+export function createEditorStore({ initialWorkspace } = {}) {
   let workspace = initialWorkspace
     ? { ...guestWorkspace(), ...initialWorkspace, workspaceKey: {} }
-    : guestWorkspace(recovered.fields || emptyFields(), recovered.issue);
+    : guestWorkspace();
   const listeners = new Set();
-  // Event-scoped operation receipts survive route/workspace changes, in memory only.
-  const operations = new Map();
-  const idleOperation = () => ({ pending: null, uncertain: null, error: '' });
-  const operationKey = current => current.ownership
-    ? `${current.ownership.ownerId}:${current.ownership.eventId}` : current.workspaceKey;
+  const writes = createEditorWriteCoordinator({ getWorkspace: () => workspace, onChange: () => update(workspace) });
 
   function update(next) {
+    if (next.workspaceKey !== workspace.workspaceKey) writes.workspaceChanged();
     workspace = next;
+    workspace = { ...workspace, operation: writes.getOperation(), writeBusy: writes.isBusy(),
+      publicationHeld: writes.hasPublication(), preservationQueued: writes.hasQueuedPreservation() };
     listeners.forEach(listener => listener());
   }
 
   function editField(name, value) {
     if (!Object.hasOwn(emptyFields(), name) || typeof value !== 'string') return;
+    if (workspace.fields[name] === value) return;
+    const draftOwnerId = workspace.draftOwnerId ?? writes.authenticatedOwner();
+    if (draftOwnerId && writes.authenticatedOwner() !== draftOwnerId) return;
     const fields = { ...workspace.fields, [name]: value };
-    const storageIssue = workspace.ownership ? workspace.storageIssue : storage.write(fields);
-    update({ ...workspace, fields, revision: workspace.revision + 1, storageIssue });
+    update({ ...workspace, fields, draftOwnerId, revision: workspace.revision + 1 });
   }
 
-  function confirmSave(event, ownerId, submitted) {
+  function confirmSave(event, ownerId, submitted, operation) {
     if (workspace.workspaceKey !== submitted.workspaceKey) return false;
+    if (operation && (!writes.current(operation) || operation.sequence !== submitted.revision)) return false;
+    if (!operation && writes.isBusy()) return false;
     const snapshot = savedSnapshot(event);
     if (workspace.ownership && (workspace.ownership.ownerId !== ownerId || workspace.ownership.eventId !== event._id)) {
       throw new ApiError('Saved invitation identity could not be verified', { kind: 'protocol' });
     }
-    const storageIssue = workspace.ownership ? workspace.storageIssue : storage.clearAfterSave();
-    const cleanupProof = workspace.ownership ? workspace.cleanupProof
-      : storageIssue === 'cleanup' ? storage.cleanupProof?.() : null;
-    operations.delete(operationKey(workspace));
-    operations.delete(`${ownerId}:${event._id}`);
-    update({
-      ...workspace, confirmedSaved: snapshot,
-      ownership: { eventId: event._id, ownerId },
-      savedRevision: submitted.revision, storageIssue,
-      cleanupProof,
-      operation: { pending: null, uncertain: null, error: '' },
-    });
+    const commit = () => {
+      update({ ...workspace, confirmedSaved: snapshot, ownership: { eventId: event._id, ownerId },
+        savedRevision: submitted.revision, restorationChecked: true });
+    };
+    const key = `${ownerId}:${event._id}`;
+    if (operation) return writes.confirm(operation, 'event', commit, key);
+    if (!writes.confirmDirect(ownerId, key, submitted.revision)) return false;
+    commit();
     return true;
   }
 
-  function confirmPublish(event, submitted) {
+  function confirmPublish(event, submitted, operation) {
     if (workspace.workspaceKey !== submitted.workspaceKey || !workspace.ownership) return false;
+    if (operation && !writes.current(operation)) return false;
     const snapshot = savedSnapshot(event);
     if (snapshot.eventId !== workspace.ownership.eventId || snapshot.status !== 'published') throw new ApiError('Publication could not be confirmed', { kind: 'protocol' });
-    operations.delete(operationKey(workspace));
-    update({
-      ...workspace, confirmedSaved: snapshot,
-      operation: { pending: null, uncertain: null, error: '' },
-    });
-    return true;
+    const commit = () => update({ ...workspace, confirmedSaved: snapshot });
+    if (operation) return writes.confirm(operation, 'publication', commit);
+    if (writes.isBusy()) return false;
+    writes.resolve(workspace.ownership.ownerId, `${workspace.ownership.ownerId}:${event._id}`);
+    commit(); return true;
   }
 
   function beginOperation(kind, ownerId) {
-    if (workspace.operation.pending || workspace.operation.uncertain) return null;
-    const pending = { kind, ownerId, ledgerKey: operationKey(workspace), baseTag: workspace.confirmedSaved?.contentTag || null };
-    const operation = { pending, uncertain: null, error: '' };
-    operations.set(pending.ledgerKey, operation);
-    update({ ...workspace, operation });
-    return pending;
+    return writes.begin(kind, ownerId);
+  }
+
+  function acceptRecoveredBaseline(event, operation) {
+    const snapshot = savedSnapshot(event);
+    if (event.owner !== operation.ownerId || event._id !== workspace.ownership?.eventId) return false;
+    return writes.confirm(operation, null, () => update({ ...workspace, confirmedSaved: snapshot }));
+  }
+
+  function adoptReviewedEvent(event, operation) {
+    const snapshot = savedSnapshot(event);
+    if (event.owner !== operation.ownerId || (workspace.ownership && event._id !== workspace.ownership.eventId)) return false;
+    return writes.confirm(operation, null, () => update({ ...workspace, confirmedSaved: snapshot,
+      ownership: { ownerId: operation.ownerId, eventId: event._id }, savedRevision: -1 }), `${operation.ownerId}:${event._id}`);
   }
 
   function failOperation(pending, error) {
-    if (operations.get(pending.ledgerKey)?.pending !== pending) return;
-    const ambiguous = ['network', 'server', 'protocol'].includes(error.kind);
-    const operation = {
-      pending: null, uncertain: ambiguous ? pending : null,
-      error: ambiguous ? 'Outcome is uncertain. Keep your edits and reconcile the saved version before another write.' : error.message,
-    };
-    operations.set(pending.ledgerKey, operation);
-    if (operationKey(workspace) === pending.ledgerKey) update({ ...workspace, operation });
+    writes.fail(pending, error);
   }
 
   function reconcile(event) {
     const snapshot = savedSnapshot(event);
     const uncertain = workspace.operation.uncertain;
+    if (uncertain?.domain === 'working-copy') throw new Error('Verify the working-copy outcome in its own version domain.');
     if (workspace.operation.pending) throw new Error('A request is still pending.');
     if (!workspace.ownership || snapshot.eventId !== workspace.ownership.eventId) throw new Error('Choose an owner-verified invitation explicitly.');
     if (uncertain && snapshot.contentTag === uncertain.baseTag) throw new Error('The old version is unchanged. The timed-out request may still finish; publication remains blocked.');
     if (uncertain && !versionAdvanced(snapshot.contentTag, uncertain.baseTag)) throw new Error('A newer revision could not be verified. Publication remains blocked for review.');
-    operations.delete(operationKey(workspace));
-    update({
-      ...workspace, confirmedSaved: snapshot,
-      operation: { pending: null, uncertain: null, error: '' },
-    });
+    writes.resolve(workspace.ownership.ownerId, `${workspace.ownership.ownerId}:${snapshot.eventId}`);
+    update({ ...workspace, confirmedSaved: snapshot });
   }
 
   function beginRecoveryFence(ownerId, uncertain, expectedTag) {
     if (!workspace.ownership || workspace.ownership.ownerId !== ownerId ||
         workspace.operation.pending || workspace.operation.uncertain !== uncertain || !uncertain ||
         uncertain.ownerId !== ownerId) return null;
-    const pending = { kind: 'fence', ownerId, ledgerKey: operationKey(workspace), expectedTag };
-    const operation = { ...workspace.operation, pending };
-    operations.set(pending.ledgerKey, operation);
-    update({ ...workspace, operation });
-    return pending;
+    return writes.beginFence(ownerId, uncertain, expectedTag);
   }
 
   function settleRecoveryFence(pending, error) {
-    const current = operations.get(pending.ledgerKey);
-    if (current?.pending !== pending) return false;
-    const operation = { ...current, pending: null, error: error ?? current.error };
-    operations.set(pending.ledgerKey, operation);
-    if (operationKey(workspace) === pending.ledgerKey) update({ ...workspace, operation });
-    return true;
+    return writes.settleFence(pending, error);
   }
 
   function openSaved(event, ownerId, keepFields = false) {
-    if (workspace.operation.pending) throw new Error('Wait for the pending request before replacing this workspace.');
+    if (writes.isBusy()) throw new Error('Wait for the pending request before replacing this workspace.');
     const snapshot = savedSnapshot(event);
     if (keepFields && workspace.operation.uncertain?.ownerId !== ownerId) throw new Error('Sign in to the original account to recover this request.');
-    const operation = operations.get(`${ownerId}:${snapshot.eventId}`) || idleOperation();
+    const operation = writes.getOperation(ownerId, `${ownerId}:${snapshot.eventId}`);
     if (operation.pending) throw new Error('A request for this invitation is still pending.');
     const fields = keepFields ? workspace.fields : { ...snapshot.fields };
-    const storageIssue = keepFields ? storage.clearAfterSave() : null;
-    update({ ...guestWorkspace(fields, storageIssue),
+    update({ ...guestWorkspace(fields),
       ownership: { eventId: snapshot.eventId, ownerId },
       confirmedSaved: snapshot, savedRevision: keepFields ? -1 : 0,
       operation,
-      cleanupProof: storageIssue === 'cleanup' ? storage.cleanupProof?.() : null,
     });
   }
 
   function clearPrivate() {
-    if (workspace.ownership) update(guestWorkspace());
+    if (workspace.ownership || workspace.draftOwnerId) {
+      writes.forgetPrivate();
+      update(guestWorkspace());
+    }
   }
 
-  function retryGuestCleanup() {
-    if (!workspace.ownership || workspace.storageIssue !== 'cleanup' || !workspace.cleanupProof) return;
-    const issue = storage.retryCleanup(workspace.cleanupProof);
-    if (issue === 'changed') throw new Error('The guest recovery record changed. Nothing was removed.');
-    update({ ...workspace, storageIssue: issue, cleanupProof: issue ? workspace.cleanupProof : null });
+  function restoreProgress({ event, copy, ownerId, captured, fields = copy.fields, replace = false }) {
+    if (copy.ownerId !== ownerId || writes.authenticatedOwner() !== ownerId || writes.isBusy() || writes.hasPublication()) return false;
+    if (workspace.workspaceKey !== captured.workspaceKey || workspace.revision !== captured.revision
+        || workspace.operation !== captured.operation) return false;
+    const snapshot = event ? savedSnapshot(event) : null;
+    if (event && (event.owner !== ownerId || event._id !== copy.eventId)) return false;
+    const target = event && writes.getOperation(ownerId, `${ownerId}:${event._id}`);
+    if (target && (target.pending || target.uncertain)) return false;
+    const dirty = workspace.ownership
+      ? Object.entries(workspace.fields).some(([name, value]) => value !== workspace.confirmedSaved.fields[name])
+      : Object.entries(workspace.fields).some(([name, value]) => value !== emptyFields()[name]);
+    if (dirty && !replace) return false;
+    const sameSaved = snapshot && Object.entries(fields).every(([name, value]) => value === snapshot.fields[name]);
+    update({ ...guestWorkspace({ ...fields }), draftOwnerId: ownerId,
+      ownership: snapshot ? { ownerId, eventId: copy.eventId } : null,
+      confirmedSaved: snapshot, savedRevision: sameSaved ? 0 : -1, restoredDraftId: copy.id, restorationChecked: true });
+    if (!writes.restoreRecord(ownerId, copy, Object.entries(fields).every(([name, value]) => value === copy.fields[name]) ? 0 : null)) return false;
+    update(workspace);
+    return true;
+  }
+
+  function bindAccount(ownerId) {
+    if (!ownerId || workspace.ownership || workspace.draftOwnerId) return;
+    update({ ...workspace, draftOwnerId: ownerId });
   }
 
   return {
     getSnapshot: () => workspace,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    editField, confirmSave, confirmPublish, beginOperation, failOperation, reconcile, openSaved, clearPrivate, retryGuestCleanup,
-    beginRecoveryFence, settleRecoveryFence,
-    startGuest() { if (!workspace.operation.pending) update(guestWorkspace()); },
+    editField, confirmSave, confirmPublish, beginOperation, failOperation, reconcile, openSaved, clearPrivate, bindAccount, acceptRecoveredBaseline, adoptReviewedEvent,
+    beginRecoveryFence, settleRecoveryFence, restoreProgress,
+    writeCoordinator: writes,
+    startGuest() {
+      if (!writes.isBusy() && !writes.hasPublication()) {
+        update({ ...guestWorkspace(), draftOwnerId: writes.authenticatedOwner() });
+      }
+    },
   };
 }

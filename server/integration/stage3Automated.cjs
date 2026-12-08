@@ -18,8 +18,18 @@ const repo = require('../repositories/eventRepository');
 const service = require('../services/eventService');
 const { contentTag } = require('../utils/eventVersion');
 
-const reportDir = path.resolve(__dirname, '../../../Vento-Codex/handoffs/Stage3_Handoffs/AT_2026-12-03',
-  process.argv.includes('--final-pass') ? 'final-pass' : '.');
+const evidenceFolder = process.argv.includes('--m509') ? 'M509_2026-12-07'
+  : process.argv.includes('--m508') ? 'M508_2026-12-07'
+  : process.argv.includes('--m507') ? 'M507_2026-12-07'
+  : process.argv.includes('--m506') ? 'M506_2026-12-07'
+  : process.argv.includes('--m505') ? 'M505_2026-12-06'
+  : process.argv.includes('--m504') ? 'M504_2026-12-05'
+  : process.argv.includes('--m503') ? 'M503_2026-12-05'
+  : process.argv.includes('--vento033') ? 'VENTO033_2026-12-04' : null;
+const reportDir = evidenceFolder
+  ? path.resolve(__dirname, '../../../Vento-Codex/handoffs/Stage3_Handoffs', evidenceFolder, uri.split('/').at(-1))
+  : path.resolve(__dirname, '../../../Vento-Codex/handoffs/Stage3_Handoffs/AT_2026-12-03',
+    process.argv.includes('--final-pass') ? 'final-pass' : '.');
 fs.mkdirSync(reportDir, { recursive: true });
 const origin = 'http://127.0.0.1:38150';
 const password = 'Synthetic-stage3-only-password-2026!';
@@ -126,8 +136,10 @@ async function main() {
   app.response.json = function (body) {
     const endpoint = this.req.originalUrl.split('?')[0];
     if (browserFault?.mode === 'delay-response' && endpoint === browserFault.path && this.req.method === browserFault.method) {
+      const delayMs = browserFault.delayMs;
       browserFault = null;
       releaseBrowserResponse = () => normalJson.call(this, body);
+      if (delayMs) setTimeout(() => { releaseBrowserResponse?.(); releaseBrowserResponse = null; }, delayMs);
       console.log('Browser response held');
       return this;
     }
@@ -328,12 +340,26 @@ async function main() {
 
   const report = { database: db.databaseName, mongoVersion: (await db.admin().command({ buildInfo: 1 })).version,
     mongooseVersion: mongoose.version, driverVersion: require('mongodb/package.json').version,
+    mongooseDriverVersion: require('node:module').createRequire(require.resolve('mongoose'))('mongodb/package.json').version,
     isolation: { host: '127.0.0.1', port: 37147, ttlCleanup: false, reusedCollections: false, drops: false },
     results, pass: results.filter(item => item.status === 'PASS').length, fail: results.filter(item => item.status === 'FAIL').length };
   fs.writeFileSync(path.join(reportDir, 'real-mongo-results.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify({ pass: report.pass, fail: report.fail }));
   if (report.fail) process.exitCode = 1;
   if (process.argv.includes('--serve')) {
+    // Manual browser fault injection only, on this guarded synthetic database.
+    // Hold one insert before MongoDB so a later reserved-ID continuation can race it.
+    let heldEventId = null;
+    let releaseInsert = null;
+    const nativeInsert = Event.collection.insertOne.bind(Event.collection);
+    Event.collection.insertOne = async (...args) => {
+      if (heldEventId === String(args[0]._id)) {
+        heldEventId = null;
+        console.log('Synthetic first Event insert held before MongoDB');
+        await new Promise(resolve => { releaseInsert = resolve; });
+      }
+      return nativeInsert(...args);
+    };
     fs.writeFileSync(path.join(reportDir, 'isolated-browser-environment.json'), JSON.stringify({ database: db.databaseName,
       api: address, client: origin, syntheticPassword: password, failures: report.fail }, null, 2));
     console.log('Isolated test API ready on 127.0.0.1:38149; send stop on stdin to close.');
@@ -341,14 +367,18 @@ async function main() {
       process.stdin.setEncoding('utf8'); process.stdin.resume();
       process.stdin.on('data', async value => {
         for (const line of value.trim().split('\n')) {
-          if (line === 'stop') { releaseBrowserResponse?.(); resolve(); continue; }
+          if (line === 'stop') { releaseBrowserResponse?.(); releaseInsert?.(); resolve(); continue; }
           try {
             const command = JSON.parse(line);
             if (command.action === 'release') {
               releaseBrowserResponse?.(); releaseBrowserResponse = null;
+              releaseInsert?.(); releaseInsert = null;
+            } else if (command.action === 'hold-next-create' && /^[a-f0-9]{24}$/.test(command.eventId)) {
+              heldEventId = command.eventId;
             } else if (command.action === 'expire-sessions') {
               await db.collection('vento_sessions').updateMany({}, { $set: { expires: new Date(0) } });
-            } else if (/^\/api\/(events|auth)(\/|$)/.test(command.path) && ['GET', 'PUT', 'POST'].includes(command.method)) {
+            } else if (/^\/api\/(events|auth|draft-recovery)(\/|$)/.test(command.path) && ['GET', 'PUT', 'POST'].includes(command.method)) {
+              if (command.delayMs !== undefined && (!Number.isInteger(command.delayMs) || command.delayMs < 1 || command.delayMs > 10000)) throw new Error('Invalid synthetic response delay');
               if (command.mode === 'disconnect-after') dropResponse = command;
               else if (['disconnect-before', 'delay-response'].includes(command.mode)) browserFault = command;
               else throw new Error('Unknown fault mode');

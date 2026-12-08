@@ -9,6 +9,23 @@ import OwnerActions from '../invitation-management/OwnerActions';
 import './editor.css';
 import RecoveryControls from '../invitation-management/RecoveryControls';
 import { compareInvitationFields } from '../invitation-management/compareInvitationFields';
+import { useEditorAutosave } from './useEditorAutosave';
+import { useEditorRecovery } from './useEditorRecovery';
+import EditingProgressReview from './EditingProgressReview';
+import { useDraftLocator } from './useDraftLocator';
+import { useEditorActivity } from './useEditorActivity';
+
+const preservationMessages = {
+  pending: ['Changes pending preservation.', 'التغييرات بانتظار حفظ تقدم التحرير.'],
+  preserving: ['Preserving editing progress…', 'جارٍ حفظ تقدم التحرير…'],
+  preserved: ['Editing progress preserved.', 'تم حفظ تقدم التحرير.'],
+  saved: ['Changes saved privately.', 'تم حفظ التغييرات بشكل خاص.'],
+  offline: ['Offline: progress is not backed up. Your edits remain here, but refreshing may lose them.', 'غير متصل: لم يُحفظ تقدمك على الخادم. التعديلات هنا، وقد تضيع عند تحديث الصفحة.'],
+  uncertain: ['Connection interrupted — changes are still in this editor. Keep this page open while saved progress is checked.', 'انقطع الاتصال — تعديلاتك ما زالت في المحرر. أبقِ الصفحة مفتوحة أثناء التحقق من التقدم المحفوظ.'],
+  conflict: ['Different server editing progress requires review. Your current edits remain here.', 'يوجد تقدم تحرير مختلف على الخادم يحتاج إلى مراجعة. تعديلاتك الحالية ما زالت هنا.'],
+  unavailable: ['Editing progress could not be preserved. Your edits remain here; refreshing may lose them.', 'تعذر حفظ تقدم التحرير. تعديلاتك هنا وقد تضيع عند تحديث الصفحة.'],
+  unpreserved: ['Current editing progress is not yet backed up. Edit again to resume preservation.', 'لم يُحفظ تقدم التحرير الحالي بعد. تابع التحرير لاستئناف الحفظ.'],
+};
 
 export default function EditorPage() {
   const { workspace, actions } = useEditor();
@@ -16,6 +33,10 @@ export default function EditorPage() {
   const { openAuth } = useAuthDialog();
   const auth = useAuth();
   const saveAction = useEditorActions();
+  const preservation = useEditorAutosave();
+  const recovery = useEditorRecovery();
+  useDraftLocator();
+  useEditorActivity();
 
   if (!canView) {
     return (
@@ -28,9 +49,6 @@ export default function EditorPage() {
     );
   }
 
-  const storageMessage = workspace.storageIssue === 'cleanup'
-    ? 'Your invitation was saved, but the old guest recovery copy could not be removed. Browser storage is unavailable.'
-    : 'Guest recovery is unavailable or its data could not be restored. Your current edits remain in memory.';
   const event = workspace.ownership ? {
     ...workspace.confirmedSaved.fields,
     _id: workspace.ownership.eventId,
@@ -41,7 +59,18 @@ export default function EditorPage() {
 
   return (
     <section className="invitation-editor" aria-label="Invitation editor">
-      {workspace.storageIssue && <p className="auth-notice" role="status">{storageMessage}</p>}
+      <EditingProgressReview review={recovery.review} fields={workspace.fields} busy={workspace.writeBusy}
+        onAccept={recovery.acceptReview} onClose={recovery.closeReview} />
+      {preservation && <p className="auth-notice" role="status" aria-label="Draft preservation"
+        dir={workspace.fields.language === 'ar' ? 'rtl' : 'ltr'} lang={workspace.fields.language}>
+        {preservationMessages[preservation][workspace.fields.language === 'ar' ? 1 : 0]}
+      </p>}
+      {!auth.authenticated && <p className="auth-notice">Guest designs are temporary. Refreshing or closing this tab loses your edits.</p>}
+      {recovery.checking && <p role="status">{workspace.fields.language === 'ar' ? 'جارٍ التحقق من تقدمك المحفوظ…' : 'Checking your saved progress…'}</p>}
+      {(recovery.uncertain || recovery.needsReview) && !recovery.checking && <button type="button" onClick={recovery.recover}>
+        {recovery.needsReview ? (workspace.fields.language === 'ar' ? 'مراجعة التغييرات المحفوظة' : 'Review saved changes')
+          : (workspace.fields.language === 'ar' ? 'التحقق من التقدم المحفوظ' : 'Check saved progress')}
+      </button>}
       {workspace.ownership && compareInvitationFields(workspace.fields, workspace.confirmedSaved).length > 0 && (
         <p className="auth-notice" role="status">You have unsaved changes. Choose Save Changes to save them.</p>
       )}

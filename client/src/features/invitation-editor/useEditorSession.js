@@ -5,9 +5,8 @@ import { useEditor } from './EditorContext';
 export function useEditorSession() {
   const auth = useAuth();
   const { workspace, actions } = useEditor();
-  const canView = !workspace.ownership || (
-    auth.authenticated && workspace.ownership.ownerId === auth.user.id
-  );
+  const ownerId = workspace.ownership?.ownerId ?? workspace.draftOwnerId;
+  const canView = !ownerId || (auth.authenticated && ownerId === auth.user.id);
 
   return { canView, clearPrivate: actions.clearPrivate };
 }

@@ -1,4 +1,4 @@
-import { createEvent, updateEvent } from '../../api/eventApi';
+import { saveEditorDraft } from './editorSaveWorkflow';
 import { useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ApiError } from '../../api/request';
@@ -21,24 +21,24 @@ export function useEditorActions() {
 
   async function save() {
     const submitted = actions.getSnapshot();
-    if (submitted.operation.pending || submitted.operation.uncertain || auth.initialLoading || auth.pending) return false;
+    if (submitted.operation.pending || submitted.operation.status === 'conflict' || auth.initialLoading || auth.pending) return false;
     if (!auth.authenticated) { openAuth(); return false; }
     const user = auth.user;
     if (submitted.ownership && submitted.ownership.ownerId !== user.id) return false;
-    const operation = actions.beginOperation(submitted.ownership ? 'save' : 'create', user.id);
+    const writes = actions.writeCoordinator;
+    let operation = writes.begin(submitted.ownership ? 'save' : 'create', user.id, { uncertain: submitted.operation.uncertain });
     if (!operation) return false;
     saveOrigin.current = operation;
     try {
-      const result = submitted.ownership
-        ? await updateEvent(submitted.ownership.eventId, submitted.fields, submitted.confirmedSaved?.contentTag)
-        : await createEvent(submitted.fields);
-      if (result?.success === false) throw new ApiError('Save was not confirmed', { kind: 'protocol' });
+      const result = await saveEditorDraft({ writes, token: operation,
+        previous: submitted.operation.uncertain ?? submitted.operation.saveCommand,
+        workspace: submitted, onPhase: next => { operation = next; } });
       if (currentUser.current !== user) throw new ApiError('Session changed; save outcome needs review', { kind: 'protocol' });
-      if (!actions.confirmSave(result.data, user.id, submitted)) {
+      if (!actions.confirmSave(result.event, user.id, submitted, operation)) {
         throw new ApiError('Workspace changed; save outcome requires review', { kind: 'protocol' });
       }
-      if (!submitted.ownership && saveOrigin.current === operation) {
-        navigate(`/edit/${result.data._id}`, { replace: true });
+      if (!submitted.ownership && saveOrigin.current?.id === operation.id) {
+        navigate(`/edit/${result.event._id}`, { replace: true });
       }
       return true;
     } catch (failure) {
@@ -51,7 +51,8 @@ export function useEditorActions() {
   return {
     save,
     saving: Boolean(workspace.operation.pending && ['save', 'create'].includes(workspace.operation.pending.kind)),
-    disabled: Boolean(workspace.operation.pending || workspace.operation.uncertain || auth.initialLoading || auth.pending),
+    disabled: Boolean(workspace.writeBusy || workspace.publicationHeld || workspace.operation.pending
+      || workspace.operation.status === 'conflict' || auth.initialLoading || auth.pending),
     error: workspace.operation.error,
   };
 }

@@ -16,6 +16,7 @@ export default function App() {
           <Route element={<ApplicationLayout />}>
             <Route path="/" element={<EditorRoute />} />
             <Route path="/edit/:id" element={<EditorRoute />} />
+            <Route path="/draft/:draftId" element={<EditorRoute />} />
             <Route path="/login" element={<AuthPage mode="login" />} />
             <Route path="/signup" element={<AuthPage mode="signup" />} />
             <Route path="/event/:id" element={<EventManagement />} />

@@ -94,6 +94,48 @@ test('HTTP login accepts correct credentials, rejects wrong credentials and inac
   assert.equal((await d.request('/api/auth/login', 'POST', { email: 'a@example.com', password: 'password8' })).status, 403);
 });
 
+test('VENTO-033 operator objects cannot authenticate or register accounts', async () => {
+  for (const input of [
+    { email: { $ne: null }, password: 'password8' },
+    { email: 'a@example.com', password: { $regex: '.*' } },
+  ]) {
+    const c = customer(); await c.bootstrap();
+    assert.equal((await c.request('/api/auth/login', 'POST', input)).status, 400);
+    assert.equal((await c.request('/api/auth/register', 'POST', { name: 'Customer', ...input })).status, 400);
+    assert.equal((await c.request('/api/auth/me')).status, 401);
+  }
+  assert.equal(users.size, 0);
+});
+
+test('VENTO-033 projection/operator extras cannot disclose hashes or alter authentication identity', async () => {
+  const c = customer(); await c.bootstrap();
+  const injection = { projection: { name: '$passwordHash' }, select: '-name +passwordHash',
+    $_internalSchemaXor: [{ email: { $ne: null } }, { $alwaysFalse: 1 }] };
+  const registration = await c.request('/api/auth/register', 'POST', {
+    name: 'Customer', email: 'a@example.com', password: 'password8', ...injection,
+  });
+  assert.equal(registration.status, 201);
+  const id = registration.data.user.id;
+  const hash = users.get(id).passwordHash;
+  assert.ok(hash);
+  assert.equal((await c.request('/api/auth/logout', 'POST')).status, 200);
+  await c.bootstrap();
+  assert.equal((await c.request('/api/auth/login', 'POST', {
+    email: 'a@example.com', password: 'incorrect', ...injection,
+  })).status, 401);
+  const login = await c.request('/api/auth/login', 'POST', {
+    email: 'a@example.com', password: 'password8', ...injection,
+  });
+  const me = await c.request('/api/auth/me?select=%2BpasswordHash&projection%5Bname%5D=%24passwordHash');
+  for (const response of [registration, login, me]) {
+    assert.ok([200, 201].includes(response.status));
+    assert.deepEqual(Object.keys(response.data.user).sort(), ['email', 'id', 'name']);
+    assert.equal(response.data.user.id, id);
+    assert.equal(JSON.stringify(response.data).includes(hash), false);
+    assert.equal(JSON.stringify(response.data).includes('passwordHash'), false);
+  }
+});
+
 test('HTTP registration rejects invalid/duplicate input and CSRF-free login or registration', async () => {
   const c = customer();
   assert.equal((await c.request('/api/auth/register', 'POST')).status, 403);

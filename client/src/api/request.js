@@ -15,10 +15,46 @@ export function createTransport({ baseUrl = '', fetcher = (...args) => fetch(...
   const reset = ({ keepCsrf = false } = {}) => { generation++; if (!keepCsrf) csrfToken = null; bootstrap = null; };
   const setCsrf = token => { generation++; csrfToken = token; bootstrap = null; };
 
-  async function request(path, { method = 'GET', body, protected: privateRequest = false, csrf = false } = {}) {
+  const interrupted = signal => signal?.reason instanceof ApiError ? signal.reason
+    : new ApiError('Request interrupted; its server outcome may require review', { kind: 'aborted' });
+
+  async function request(path, options = {}) {
+    const { signal, timeoutMs } = options;
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs <= 0)) {
+      throw new ApiError('Invalid request deadline', { kind: 'validation' });
+    }
+    if (!signal && timeoutMs === undefined) return performRequest(path, options);
+
+    const controller = new AbortController();
+    let timer;
+    let rejectInterruption;
+    const interruption = new Promise((resolve, reject) => {
+      void resolve;
+      rejectInterruption = reject;
+    });
+    const stop = error => {
+      controller.abort(error);
+      rejectInterruption(error);
+    };
+    const onAbort = () => stop(new ApiError('Request interrupted; its server outcome may require review', { kind: 'aborted' }));
+    if (signal?.aborted) onAbort(); else signal?.addEventListener('abort', onAbort, { once: true });
+    if (timeoutMs !== undefined) {
+      timer = setTimeout(() => stop(new ApiError('Request timed out; its server outcome may require review', { kind: 'timeout' })), timeoutMs);
+    }
+    try {
+      return await Promise.race([performRequest(path, { ...options, signal: controller.signal }), interruption]);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+    }
+  }
+
+  async function performRequest(path, { method = 'GET', body, protected: privateRequest = false, csrf = false, signal } = {}) {
+    if (signal?.aborted) throw interrupted(signal);
     const started = generation;
     const headers = { Accept: 'application/json' };
     if (csrf) headers['X-CSRF-Token'] = await getCsrf();
+    if (signal?.aborted) throw interrupted(signal);
     if (csrf && started !== generation) throw new ApiError('Session changed during request', { kind: 'stale' });
     const mutation = !['GET', 'HEAD'].includes(method);
     if (mutation) headers['Content-Type'] = 'application/json';
@@ -27,14 +63,17 @@ export function createTransport({ baseUrl = '', fetcher = (...args) => fetch(...
       response = await fetcher(`${baseUrl.replace(/\/$/, '')}${path}`, {
         method, credentials: 'include', cache: 'no-store', headers,
         ...(mutation ? { body: JSON.stringify(body ?? {}) } : {}),
+        ...(signal ? { signal } : {}),
       });
     } catch {
+      if (signal?.aborted) throw interrupted(signal);
       throw new ApiError('Unable to reach the server');
     }
     let data;
     try { data = await response.json(); } catch {
       if (response.ok) throw new ApiError('Invalid server response', { status: response.status, kind: 'protocol' });
     }
+    if (signal?.aborted) throw interrupted(signal);
     if (!response.ok) {
       const status = response.status;
       const accountInvalid = status === 403 && data?.message === 'Invalid or inactive account';

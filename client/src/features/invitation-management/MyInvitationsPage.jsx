@@ -5,6 +5,7 @@ import { useAuth } from '../../auth/AuthContext';
 import { useAuthDialog } from '../../auth/AuthDialogContext';
 import RequireAuth from '../../auth/RequireAuth';
 import { useCurrentUser } from '../../auth/useCurrentUser';
+import ResumeDrafts from './ResumeDrafts';
 
 function OwnerList() {
   const { user } = useAuth();
@@ -39,6 +40,7 @@ function OwnerList() {
 
   return <section className="auth-card invitations-dashboard">
     <h1>My Invitations</h1>
+    <ResumeDrafts key={user.id} />
     {recovery && <p>Choose a record to inspect. Matching names or dates do not prove it is your timed-out create.</p>}
     <button type="button" disabled={state.loading} onClick={() => {
       setState({ items: [], cursor: null, loading: true, error: '' });

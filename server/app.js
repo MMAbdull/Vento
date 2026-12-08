@@ -19,7 +19,12 @@ function createApp({ client, dbName, secret, origins, production = true, clock, 
   });
   app.use(cors({ origin: origins, credentials: true,
     methods: ['GET', 'POST', 'PUT', 'OPTIONS'], allowedHeaders: ['Content-Type', 'X-CSRF-Token'] }));
-  app.use(express.json({ limit: '32kb' }));
+  const ordinaryJson = express.json({ limit: '32kb' });
+  const saveIntentJson = express.json({ limit: '36kb' });
+  app.use((req, res, next) => {
+    const manualIntent = req.method === 'POST' && /^\/api\/draft-recovery\/[a-f0-9]{64}\/save-intent$/.test(req.path);
+    return (manualIntent ? saveIntentJson : ordinaryJson)(req, res, next);
+  });
   const foundation = createSessionFoundation({ client, dbName, secret, production, clock });
   app.locals.sessionStore = foundation.store;
   app.locals.sessionSecret = secret;
@@ -33,6 +38,7 @@ function createApp({ client, dbName, secret, origins, production = true, clock, 
     return foundation.middleware(req, res, next);
   });
   app.use('/api/auth', require('./routes/authRoutes'));
+  app.use('/api/draft-recovery', require('./routes/draftRecoveryRoutes'));
   app.use('/api/events', require('./routes/eventRoutes'));
   app.use('/api/events', require('./routes/rsvpRoutes'));
   app.get('/api/health', (req, res) => res.json({ success: true, message: 'Vento API is running' }));

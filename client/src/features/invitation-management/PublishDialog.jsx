@@ -13,7 +13,7 @@ export default function PublishDialog({ workflow, onSave }) {
         <dl>
           {Object.entries(FIELD_LABELS).map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{readableValue(dialog.snapshot.fields[key], key)}</dd></div>)}
           <dt>Saved time</dt><dd>{dialog.snapshot.updatedAt || 'Unavailable'}</dd>
-          <dt>Version</dt><dd>Revision {dialog.snapshot.contentTag.split(':')[2]} · {dialog.snapshot.contentTag.slice(-12)}</dd>
+          <dt>Version</dt><dd>Saved version {dialog.snapshot.contentTag.split(':')[2]} · {dialog.snapshot.contentTag.slice(-12)}</dd>
         </dl>
         <button type="button" disabled={blocked} onClick={workflow.confirm}>Confirm Publish</button>
         <button type="button" className="auth-secondary" onClick={workflow.close}>Cancel</button>
