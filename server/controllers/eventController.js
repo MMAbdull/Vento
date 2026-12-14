@@ -1,117 +1,49 @@
-const eventService = require("../services/eventService");
+const service = require('../services/eventService');
+const { FIELDS, EventError } = require('../utils/eventVersion');
+const lifecycle = require('../services/draftLifecycleService');
 
-const createEvent = async (req, res) => {
-  try {
-    const event = await eventService.createEvent(req.body);
+function fields(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new EventError('Invalid invitation body');
+  return Object.fromEntries(FIELDS.filter(name => Object.hasOwn(body, name)).map(name => [name, body[name]]));
+}
 
-    res.status(201).json({
-      success: true,
-      data: event,
-    });
-  } catch (error) {
-    res.status(400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
-
-const getEventById = async (req, res) => {
-  try {
-    const event = await eventService.findEventById(req.params.id);
-
-    if (!event) {
-      return res.status(404).json({
-        success: false,
-        message: "Event not found",
-      });
+function handler(operation, status = 200, envelope = false) {
+  return async (req, res) => {
+    try {
+      const data = await operation(req);
+      if (data === null) return res.status(404).json({ success: false, message: 'Event not found' });
+      return res.status(status).json(envelope ? { success: true, ...data } : { success: true, data });
+    } catch (error) {
+      const code = error instanceof EventError ? error.statusCode : 503;
+      return res.status(code).json({ success: false, message: error instanceof EventError ? error.message : 'Unable to complete invitation request',
+        ...(error instanceof EventError && error.code ? { code: error.code } : {}) });
     }
-
-    res.status(200).json({
-      success: true,
-      data: event,
-    });
-  } catch (error) {
-    res.status(400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
-
-const getEventBySlug = async (req, res) => {
-  try {
-    const event = await eventService.findEventBySlug(req.params.slug);
-
-    if (!event) {
-      return res.status(404).json({
-        success: false,
-        message: "Event not found",
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      data: event,
-    });
-  } catch (error) {
-    res.status(400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
-
-const updateEvent = async (req, res) => {
-  try {
-    const event = await eventService.updateEvent(req.params.id, req.body);
-
-    if (!event) {
-      return res.status(404).json({
-        success: false,
-        message: "Event not found",
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      data: event,
-    });
-  } catch (error) {
-    res.status(400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
-
-const publishEvent = async (req, res) => {
-  try {
-    const event = await eventService.publishEvent(req.params.id);
-
-    if (!event) {
-      return res.status(404).json({
-        success: false,
-        message: "Event not found",
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      data: event,
-    });
-  } catch (error) {
-    res.status(400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-};
+  };
+}
 
 module.exports = {
-  createEvent,
-  getEventById,
-  getEventBySlug,
-  updateEvent,
-  publishEvent,
+  createEvent: handler(req => service.createEvent({ ...fields(req.body), owner: req.user.id }), 201),
+  getEventById: handler(req => lifecycle.readEvent(req.params.id, req.user.id), 200, true),
+  getEventBySlug: handler(req => service.findEventBySlug(req.params.slug)),
+  updateEvent: handler(req => service.updateOwnedEvent(req.params.id, req.user.id, fields(req.body), req.body.expectedContentTag)),
+  publishEvent: handler(req => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) || Object.keys(req.body).some(key => key !== 'expectedContentTag')) throw new EventError('Publish accepts only a saved-version precondition');
+    return service.publishOwnedEvent(req.params.id, req.user.id, req.body.expectedContentTag);
+  }),
+  listEvents: handler(req => service.listOwnedEvents(req.user.id, req.query)),
+  revisionFence: handler(req => {
+    if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body) ||
+        Object.keys(req.body).some(key => key !== 'expectedContentTag')) {
+      throw new EventError('Revision fence accepts only a saved-version precondition');
+    }
+    return service.fenceOwnedEvent(req.params.id, req.user.id, req.body.expectedContentTag);
+  }),
+  activity: handler(req => {
+    if (Object.keys(req.query).length) throw new EventError('Unsupported lifecycle query');
+    return lifecycle.activityEvent(req.params.id, req.user.id, req.body);
+  }, 200, true),
+  recoverDraft: handler(req => {
+    if (Object.keys(req.query).length) throw new EventError('Unsupported lifecycle query');
+    return lifecycle.recoverEvent(req.params.id, req.user.id, req.body);
+  }, 200, true),
 };

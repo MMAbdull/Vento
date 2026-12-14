@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { validateRSVP } from '../features/rsvp/validateRSVP';
 import { createRSVP } from "../api/rsvpApi";
 import "../styles/components/RSVPForm.css";
 
 function RSVPForm({ eventId }) {
+  const submitting = useRef(false);
   const [formData, setFormData] = useState({
     guestName: "",
     status: "attending",
@@ -20,21 +22,21 @@ function RSVPForm({ eventId }) {
     setFormData((previousData) => ({
       ...previousData,
       [name]: value,
+      ...(name === 'status' ? { guestCount: value === 'not-attending' ? 0 : Math.max(1, Number(previousData.guestCount) || 1) } : {}),
     }));
   };
 
   const handleSubmit = async (submitEvent) => {
     submitEvent.preventDefault();
+    if (submitting.current) return;
+    submitting.current = true;
 
     try {
       setError("");
       setMessage("");
       setIsSubmitting(true);
 
-      await createRSVP(eventId, {
-        ...formData,
-        guestCount: Number(formData.guestCount),
-      });
+      await createRSVP(eventId, validateRSVP(formData));
 
       setMessage("Your RSVP has been submitted.");
 
@@ -47,6 +49,7 @@ function RSVPForm({ eventId }) {
     } catch (error) {
       setError(error.message);
     } finally {
+      submitting.current = false;
       setIsSubmitting(false);
     }
   };
@@ -72,6 +75,7 @@ function RSVPForm({ eventId }) {
             placeholder="Enter your name"
             value={formData.guestName}
             onChange={handleChange}
+            maxLength={200}
             required
           />
         </div>
@@ -90,19 +94,20 @@ function RSVPForm({ eventId }) {
           </select>
         </div>
 
-        <div className="rsvp-form__field">
+        {formData.status === 'attending' && <div className="rsvp-form__field">
           <label htmlFor="guestCount">Number of Guests</label>
 
           <input
             id="guestCount"
             name="guestCount"
             type="number"
-            min="0"
+            min="1"
+            step="1"
             value={formData.guestCount}
             onChange={handleChange}
             required
           />
-        </div>
+        </div>}
 
         <div className="rsvp-form__field">
           <label htmlFor="message">
@@ -116,17 +121,18 @@ function RSVPForm({ eventId }) {
             value={formData.message}
             onChange={handleChange}
             rows="4"
+            maxLength={2000}
           />
         </div>
 
         {message && (
-          <p className="rsvp-form__success">
+          <p className="rsvp-form__success" role="status">
             {message}
           </p>
         )}
 
         {error && (
-          <p className="rsvp-form__error">
+          <p className="rsvp-form__error" role="alert">
             {error}
           </p>
         )}

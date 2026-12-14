@@ -1,90 +1,38 @@
-import { useState, useEffect } from "react";
-import { createEvent, updateEvent } from "../api/eventApi";
-import "../styles/components/EventCreation.css";
+import '../../styles/components/EventCreation.css';
 
-function EventCreation({ event, onCreated, onFormChange }) {
-  const [formData, setFormData] = useState({
-    eventType: event?.eventType || "",
-    title: event?.title || "",
-    date: event?.date ? event.date.split("T")[0] : "",
-    time: event?.time || "",
-    venue: event?.venue || "",
-    message: event?.message || "",
-    language: event?.language || "en",
-    theme: event?.theme || "classic-rose",
-  });
+export default function EditorForm({ fields, isSaved, onChange, onSave, saving, disabled, readOnly = false, error }) {
+  function handleChange(event) {
+    onChange(event.target.name, event.target.value);
+  }
 
-  useEffect(() => {
-    if (event) {
-      setFormData({
-        eventType: event.eventType || "",
-        title: event.title || "",
-        date: event.date ? event.date.split("T")[0] : "",
-        time: event.time || "",
-        venue: event.venue || "",
-        message: event.message || "",
-        language: event.language || "en",
-        theme: event.theme || "classic-rose",
-      });
-    }
-  }, [event]);
-
-  const [error, setError] = useState("");
-
-  const handleChange = (changeEvent) => {
-    const { name, value } = changeEvent.target;
-
-    const updatedData = {
-      ...formData,
-      [name]: value,
-    };
-
-    setFormData(updatedData);
-    onFormChange(updatedData);
-  };
-
-  const handleSubmit = async (submitEvent) => {
-    submitEvent.preventDefault();
-
-    try {
-      setError("");
-
-      let result;
-
-      if (event) {
-        result = await updateEvent(event._id, formData);
-      } else {
-        result = await createEvent(formData);
-      }
-
-      onCreated(result.data);
-    } catch (error) {
-      setError(error.message);
-    }
-  };
+  function handleSubmit(event) {
+    event.preventDefault();
+    onSave();
+  }
 
   return (
     <section className="event-creation">
       <div className="event-creation__header">
         <span className="event-creation__eyebrow">VENTO</span>
 
-        <h2>{event ? "Edit your event" : "Create your event"}</h2>
+        <h2>{isSaved ? "Edit your event" : "Create your event"}</h2>
 
         <p>
-          {event
+          {isSaved
             ? "Update your event details and see your invitation change."
             : "Set up the details for your invitation."}
         </p>
       </div>
 
       <form className="event-creation__form" onSubmit={handleSubmit}>
+        <fieldset disabled={readOnly} className="event-creation__fields">
         <div className="event-creation__field">
           <label htmlFor="eventType">Event Type</label>
 
           <select
             id="eventType"
             name="eventType"
-            value={formData.eventType}
+            value={fields.eventType}
             onChange={handleChange}
             required
           >
@@ -109,7 +57,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
             name="title"
             type="text"
             placeholder="e.g. Ahmad & Sara"
-            value={formData.title}
+            value={fields.title}
             onChange={handleChange}
             required
           />
@@ -123,7 +71,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
               id="date"
               name="date"
               type="date"
-              value={formData.date}
+              value={fields.date}
               onChange={handleChange}
               required
             />
@@ -136,7 +84,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
               id="time"
               name="time"
               type="time"
-              value={formData.time}
+              value={fields.time}
               onChange={handleChange}
               required
             />
@@ -151,7 +99,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
             name="venue"
             type="text"
             placeholder="e.g. Grand Ballroom"
-            value={formData.venue}
+            value={fields.venue}
             onChange={handleChange}
             required
           />
@@ -166,7 +114,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
             id="message"
             name="message"
             placeholder="Add a short message for your guests..."
-            value={formData.message}
+            value={fields.message}
             onChange={handleChange}
             rows="4"
           />
@@ -179,7 +127,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
             <select
               id="language"
               name="language"
-              value={formData.language}
+              value={fields.language}
               onChange={handleChange}
             >
               <option value="en">English</option>
@@ -193,7 +141,7 @@ function EventCreation({ event, onCreated, onFormChange }) {
             <select
               id="theme"
               name="theme"
-              value={formData.theme}
+              value={fields.theme}
               onChange={handleChange}
             >
               <option value="classic-rose">Classic Rose</option>
@@ -201,14 +149,13 @@ function EventCreation({ event, onCreated, onFormChange }) {
           </div>
         </div>
 
+        </fieldset>
         {error && <p className="event-creation__error">{error}</p>}
 
-        <button className="event-creation__submit" type="submit">
-          {event ? "Save Changes" : "Create Event"}
+        <button className="event-creation__submit" type="submit" disabled={disabled}>
+          {saving ? 'Saving…' : isSaved ? "Save Changes" : "Create Event"}
         </button>
       </form>
     </section>
   );
 }
-
-export default EventCreation;
