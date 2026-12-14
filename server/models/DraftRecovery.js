@@ -1,7 +1,30 @@
 const mongoose = require('mongoose');
 const { validateManualFields } = require('../utils/draftRecoveryValidation');
+const { canonicalLifecycle } = require('../utils/draftLifecycle');
+const { canonicalProtection } = require('../services/invitationEntitlements');
+
+function validMetadata(validate) {
+  return value => {
+    try {
+      validate(value);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
 
 const schema = new mongoose.Schema({
+  lifecycle: {
+    type: mongoose.Schema.Types.Mixed,
+    default: undefined,
+    validate: validMetadata(value => canonicalLifecycle(value, { workingCopy: true })),
+  },
+  entitlementProtection: {
+    type: mongoose.Schema.Types.Mixed,
+    default: undefined,
+    validate: validMetadata(canonicalProtection),
+  },
   _id: { type: String, required: true },
   owner: { type: mongoose.Schema.Types.ObjectId, required: true },
   scopeKey: { type: String, required: true },

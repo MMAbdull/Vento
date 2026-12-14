@@ -2,6 +2,7 @@ const DraftRecovery = require('../models/DraftRecovery');
 const { ObjectId, Long } = require('mongoose').mongo;
 const { conditionalFilter, assertRecord, revision } = require('../utils/draftRecoveryVersion');
 const { EventError } = require('../utils/eventVersion');
+const admission = require('../utils/draftLifecycleAdmission');
 
 const options = { promoteLongs: false };
 const ownerId = owner => new ObjectId(owner);
@@ -12,6 +13,14 @@ async function findOwned(id, owner) {
 
 async function findForEvent(eventId, owner) {
   return DraftRecovery.collection.findOne({ eventId: new ObjectId(eventId), owner: ownerId(owner) }, options);
+}
+
+function findAssociations(eventId) {
+  return DraftRecovery.collection.find({ eventId: new ObjectId(eventId) }, options).limit(2).toArray();
+}
+
+function findPendingSave(eventId, owner) {
+  return DraftRecovery.collection.findOne({ eventId: new ObjectId(eventId), owner: ownerId(owner), saveIntent: { $ne: null } }, options);
 }
 
 async function initialize(raw) {
@@ -29,15 +38,17 @@ async function initialize(raw) {
   }
 }
 
-async function write(raw, owner, update) {
-  const result = await DraftRecovery.collection.findOneAndUpdate(conditionalFilter(raw, ownerId(owner)), update,
+async function write(raw, owner, update, contentWrite = false) {
+  const filter = conditionalFilter(raw, ownerId(owner));
+  if (contentWrite) admission.guardActive(raw, filter);
+  const result = await DraftRecovery.collection.findOneAndUpdate(filter, update,
     { ...options, returnDocument: 'after', includeResultMetadata: false, upsert: false, collation: { locale: 'simple' } });
   if (!result) throw new EventError('Working copy changed; review the current version', 409);
   return result;
 }
 
-function updateFields(raw, owner, fields) {
-  return write(raw, owner, { $set: { fields, updatedAt: new Date() }, $inc: { writeRevision: Long.ONE } });
+function updateFields(raw, owner, fields, contentWrite = true) {
+  return write(raw, owner, { $set: { fields, updatedAt: new Date() }, $inc: { writeRevision: Long.ONE } }, contentWrite);
 }
 
 function fence(raw, owner) {
@@ -49,20 +60,20 @@ function activity(raw, owner, now) {
   return write(raw, owner, { $set: { lastMeaningfulActivityAt: new Date(now) }, $inc: { writeRevision: Long.ONE } });
 }
 
-function saveState(raw, owner, changes) {
+function saveState(raw, owner, changes, contentWrite = false) {
   if (Object.keys(changes).some(name => !['saveIntent', 'lastSave', 'manualBaseline'].includes(name))) {
     throw new EventError('Invalid Save state transition', 503);
   }
   const updatedAt = new Date();
   assertRecord({ ...raw, ...changes, updatedAt });
-  return write(raw, owner, { $set: { ...changes, updatedAt }, $inc: { writeRevision: Long.ONE } });
+  return write(raw, owner, { $set: { ...changes, updatedAt }, $inc: { writeRevision: Long.ONE } }, contentWrite);
 }
 
-function reserveIntent(raw, owner, saveIntent, fields) {
+function reserveIntent(raw, owner, saveIntent, fields, contentWrite = true) {
   const updatedAt = new Date();
   const changes = { saveIntent, updatedAt, ...(fields === undefined ? {} : { fields }) };
   assertRecord({ ...raw, ...changes });
-  return write(raw, owner, { $set: changes, $inc: { writeRevision: Long.ONE } });
+  return write(raw, owner, { $set: changes, $inc: { writeRevision: Long.ONE } }, contentWrite);
 }
 
 async function list(owner, limit, cursor) {
@@ -72,4 +83,4 @@ async function list(owner, limit, cursor) {
   return DraftRecovery.collection.find(filter, options).sort({ createdAt: -1, _id: -1 }).limit(limit + 1).toArray();
 }
 
-module.exports = { findOwned, findForEvent, initialize, updateFields, fence, activity, reserveIntent, saveState, list };
+module.exports = { findOwned, findForEvent, findAssociations, findPendingSave, initialize, updateFields, fence, activity, reserveIntent, saveState, list };

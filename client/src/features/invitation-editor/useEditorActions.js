@@ -6,6 +6,7 @@ import { useAuth } from '../../auth/AuthContext';
 import { useAuthDialog } from '../../auth/AuthDialogContext';
 import { useCurrentUser } from '../../auth/useCurrentUser';
 import { useEditor } from './EditorContext';
+import { lifecyclePaused } from './editorLifecycle';
 
 export function useEditorActions() {
   const auth = useAuth();
@@ -21,6 +22,7 @@ export function useEditorActions() {
 
   async function save() {
     const submitted = actions.getSnapshot();
+    if (lifecyclePaused(submitted)) return false;
     if (submitted.operation.pending || submitted.operation.status === 'conflict' || auth.initialLoading || auth.pending) return false;
     if (!auth.authenticated) { openAuth(); return false; }
     const user = auth.user;
@@ -51,7 +53,7 @@ export function useEditorActions() {
   return {
     save,
     saving: Boolean(workspace.operation.pending && ['save', 'create'].includes(workspace.operation.pending.kind)),
-    disabled: Boolean(workspace.writeBusy || workspace.publicationHeld || workspace.operation.pending
+    disabled: Boolean(lifecyclePaused(workspace) || workspace.writeBusy || workspace.publicationHeld || workspace.operation.pending
       || workspace.operation.status === 'conflict' || auth.initialLoading || auth.pending),
     error: workspace.operation.error,
   };

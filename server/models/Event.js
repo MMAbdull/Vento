@@ -1,9 +1,32 @@
 const mongoose = require("mongoose");
 
 const { contentDefinition } = require('../utils/eventContent');
+const { canonicalLifecycle } = require('../utils/draftLifecycle');
+const { canonicalProtection } = require('../services/invitationEntitlements');
+
+function validMetadata(validate) {
+  return value => {
+    try {
+      validate(value);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+}
 
 const eventSchema = new mongoose.Schema(
   {
+    lifecycle: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined,
+      validate: validMetadata(canonicalLifecycle),
+    },
+    entitlementProtection: {
+      type: mongoose.Schema.Types.Mixed,
+      default: undefined,
+      validate: validMetadata(canonicalProtection),
+    },
     writeRevision: {
       type: mongoose.Schema.Types.BigInt,
       default: 0n,

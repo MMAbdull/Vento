@@ -10,6 +10,10 @@ function matches(raw, filter) {
     if (key === '$and') return value.every(item => matches(raw, item));
     if (key === '$or') return value.some(item => matches(raw, item));
     if (key === '$expr') {
+      if (value.$and?.[0]?.$gte?.[0] === '$$NOW') {
+        const now = new Date();
+        return value.$and.every(item => item.$gte ? now >= item.$gte[1] : now < item.$lt[1]);
+      }
       const [typeCheck, valueCheck] = value.$and;
       const name = typeCheck.$eq[0].$type.slice(1);
       const item = cell(raw, name);
@@ -32,6 +36,18 @@ class EventCollectionDouble {
     this.lastOperation = { filter, update, options };
     const raw = this.rows.find(row => matches(row, filter));
     if (!raw) return null;
+    if (Array.isArray(update)) {
+      for (const [path, value] of Object.entries(update[0].$set)) {
+        const keys = path.split('.');
+        let target = raw;
+        for (const key of keys.slice(0, -1)) target = target[key];
+        if (value === '$$NOW') target[keys.at(-1)] = new Date();
+        else if (path === 'writeRevision' && value.$add) target[keys.at(-1)] = (raw.writeRevision || Long.ZERO).add(Long.ONE);
+        else throw Error('Unsupported modeled pipeline expression');
+      }
+      this.writes++;
+      return clone(raw);
+    }
     if (update.$set) Object.assign(raw, clone(update.$set));
     raw.writeRevision = (raw.writeRevision || Long.ZERO).add(update.$inc.writeRevision);
     this.writes++;

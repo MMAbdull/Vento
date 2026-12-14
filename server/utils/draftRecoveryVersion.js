@@ -4,9 +4,12 @@ const { EventError } = require('./eventVersion');
 const { FIELDS } = require('./eventContent');
 const { exactKeys, validateFields, validateManualFields } = require('./draftRecoveryValidation');
 const saveIntent = require('./draftSaveIntent');
+const { canonicalLifecycle } = require('./draftLifecycle');
+const { canonicalProtection } = require('../services/invitationEntitlements');
 
+const OPTIONAL_METADATA = ['lifecycle', 'entitlementProtection'];
 const GUARDED = ['owner', 'scopeKey', 'scopeKind', 'eventId', 'schemaVersion', 'fields',
-  'manualBaseline', 'writeRevision', 'createdAt', 'updatedAt', 'lastMeaningfulActivityAt', 'saveIntent', 'lastSave'];
+  'manualBaseline', 'writeRevision', 'createdAt', 'updatedAt', 'lastMeaningfulActivityAt', 'saveIntent', 'lastSave', ...OPTIONAL_METADATA];
 const idPattern = /^[a-f0-9]{64}$/;
 const objectId = value => value?._bsontype === 'ObjectId';
 const validTimestamp = value => value instanceof Date && Number.isFinite(value.getTime());
@@ -27,7 +30,7 @@ function revision(raw, writable = false, fencing = false) {
 
 function assertRecord(raw) {
   try {
-    if (!exactKeys(raw, ['_id', ...GUARDED], ['_id', ...GUARDED.filter(name => name !== 'lastSave')]) || !idPattern.test(raw._id) || !objectId(raw.owner)
+    if (!exactKeys(raw, ['_id', ...GUARDED], ['_id', ...GUARDED.filter(name => name !== 'lastSave' && !OPTIONAL_METADATA.includes(name))]) || !idPattern.test(raw._id) || !objectId(raw.owner)
         || !objectId(raw.eventId) || raw.schemaVersion !== 1
         || !['new', 'existing'].includes(raw.scopeKind) || typeof raw.scopeKey !== 'string'
         || identity(String(raw.owner), raw.scopeKey) !== raw._id
@@ -42,6 +45,8 @@ function assertRecord(raw) {
       // enforces its separate limits; later acknowledgement must not rewrite progress.
       validateManualFields(raw.fields, true);
     }
+    if (Object.hasOwn(raw, 'lifecycle')) canonicalLifecycle(raw.lifecycle, { workingCopy: true });
+    if (Object.hasOwn(raw, 'entitlementProtection')) canonicalProtection(raw.entitlementProtection);
     revision(raw);
     if (raw.manualBaseline === null) {
       if (raw.scopeKind !== 'new' || raw.lastSave !== undefined) throw Error();
@@ -61,7 +66,12 @@ function assertRecord(raw) {
 
 function contentTag(raw) {
   assertRecord(raw);
-  const bytes = BSON.serialize(Object.fromEntries(['_id', ...GUARDED].filter(key => Object.hasOwn(raw, key)).map(key => [key, raw[key]])));
+  const values = ['_id', ...GUARDED].filter(key => Object.hasOwn(raw, key)).map(key => {
+    const value = key === 'lifecycle' ? canonicalLifecycle(raw[key], { workingCopy: true })
+      : key === 'entitlementProtection' ? canonicalProtection(raw[key]) : raw[key];
+    return [key, value];
+  });
+  const bytes = BSON.serialize(Object.fromEntries(values));
   return `dr1:${raw._id}:${revision(raw)}:${createHash('sha256').update(bytes).digest('hex')}`;
 }
 

@@ -70,6 +70,7 @@ export function verifySaveResult(result, copy, intent, ownerId) {
 export async function reconcileIntent(api, copy, intent, ownerId, guard, allowCreate = false) {
   const send = async request => {
     try { return await request(); } catch (error) {
+      if (error.code?.startsWith('LIFECYCLE_')) throw error;
       // A second race requires fresh verification; it is not proof of different content.
       if (error.status === 409) throw recoveryUnknown();
       throw error;

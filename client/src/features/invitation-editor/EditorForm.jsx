@@ -1,6 +1,6 @@
 import '../../styles/components/EventCreation.css';
 
-export default function EditorForm({ fields, isSaved, onChange, onSave, saving, disabled, error }) {
+export default function EditorForm({ fields, isSaved, onChange, onSave, saving, disabled, readOnly = false, error }) {
   function handleChange(event) {
     onChange(event.target.name, event.target.value);
   }
@@ -25,6 +25,7 @@ export default function EditorForm({ fields, isSaved, onChange, onSave, saving, 
       </div>
 
       <form className="event-creation__form" onSubmit={handleSubmit}>
+        <fieldset disabled={readOnly} className="event-creation__fields">
         <div className="event-creation__field">
           <label htmlFor="eventType">Event Type</label>
 
@@ -148,6 +149,7 @@ export default function EditorForm({ fields, isSaved, onChange, onSave, saving, 
           </div>
         </div>
 
+        </fieldset>
         {error && <p className="event-creation__error">{error}</p>}
 
         <button className="event-creation__submit" type="submit" disabled={disabled}>

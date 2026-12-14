@@ -4,6 +4,7 @@ const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
 const { ObjectId, Long, BSON } = require('mongoose').mongo;
 const DraftRecovery = require('../models/DraftRecovery');
+const Event = require('../models/Event');
 const repository = require('../repositories/draftRecoveryRepository');
 const service = require('../services/draftRecoveryService');
 const eventService = require('../services/eventService');
@@ -28,6 +29,9 @@ function record(overrides = {}) {
 }
 
 beforeEach(() => {
+  // Owner status now checks whether the reserved Event exists. Keep that read
+  // explicitly database-free in this working-copy-only fixture.
+  Event.collection.findOne = async () => null;
   collection = new EventCollectionDouble();
   for (const method of ['findOne', 'findOneAndUpdate', 'find']) DraftRecovery.collection[method] = collection[method].bind(collection);
   DraftRecovery.collection.insertOne = async raw => {

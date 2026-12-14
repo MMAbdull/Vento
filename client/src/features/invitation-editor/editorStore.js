@@ -1,12 +1,13 @@
 import { ApiError } from '../../api/request';
 import { emptyFields } from './guestDraftStorage';
-import { savedSnapshot, versionAdvanced } from '../invitation-management/compareInvitationFields';
+import { savedSnapshot, sameSavedVersion, versionAdvanced } from '../invitation-management/compareInvitationFields';
 import { createEditorWriteCoordinator } from './editorWriteCoordinator';
+import { lifecycleError } from '../../api/lifecycleApi';
 
 function guestWorkspace(fields = emptyFields()) {
   return {
     fields, ownership: null, draftOwnerId: null, confirmedSaved: null, revision: 0, savedRevision: null,
-    workspaceKey: {}, operation: { pending: null, uncertain: null, error: '' },
+    workspaceKey: {}, lifecycle: null, operation: { pending: null, uncertain: null, error: '' },
   };
 }
 
@@ -75,6 +76,31 @@ export function createEditorStore({ initialWorkspace } = {}) {
     return writes.confirm(operation, null, () => update({ ...workspace, confirmedSaved: snapshot }));
   }
 
+  function refreshSavedMetadata(event, expectedTag, ownerId, lease) {
+    const snapshot = savedSnapshot(event);
+    if (event.owner !== ownerId || workspace.ownership?.ownerId !== ownerId
+        || workspace.confirmedSaved?.contentTag !== expectedTag || workspace.operation.pending
+        || workspace.operation.uncertain || !writes.current(lease)
+        || !sameSavedVersion(snapshot, workspace.confirmedSaved)
+        || !versionAdvanced(snapshot.contentTag, expectedTag)) return false;
+    update({ ...workspace, confirmedSaved: snapshot });
+    return true;
+  }
+
+  function acceptLifecycle(result, token, { settled = false } = {}) {
+    if (!writes.current(token)) return false;
+    const { event, copy, lifecycle } = result;
+    if (copy && copy.ownerId !== token.ownerId) throw lifecycleError();
+    const snapshot = event ? savedSnapshot(event) : null;
+    if (event && (event.owner !== token.ownerId || (workspace.ownership && event._id !== workspace.ownership.eventId))) throw lifecycleError();
+    const canAdopt = snapshot && (sameSavedVersion(snapshot, workspace.confirmedSaved)
+      && (snapshot.contentTag === workspace.confirmedSaved.contentTag || versionAdvanced(snapshot.contentTag, workspace.confirmedSaved.contentTag))
+      || result.reconciled && settled && !copy?.saveIntent);
+    const key = canAdopt ? `${token.ownerId}:${snapshot.eventId}` : token.ledgerKey;
+    return writes.finishObservation(token, () => update({ ...workspace, lifecycle,
+      ...(canAdopt ? { confirmedSaved: snapshot, ownership: { ownerId: token.ownerId, eventId: snapshot.eventId } } : {}) }), settled, key);
+  }
+
   function adoptReviewedEvent(event, operation) {
     const snapshot = savedSnapshot(event);
     if (event.owner !== operation.ownerId || (workspace.ownership && event._id !== workspace.ownership.eventId)) return false;
@@ -130,7 +156,7 @@ export function createEditorStore({ initialWorkspace } = {}) {
     }
   }
 
-  function restoreProgress({ event, copy, ownerId, captured, fields = copy.fields, replace = false }) {
+  function restoreProgress({ event, copy, lifecycle = null, ownerId, captured, fields = copy.fields, replace = false }) {
     if (copy.ownerId !== ownerId || writes.authenticatedOwner() !== ownerId || writes.isBusy() || writes.hasPublication()) return false;
     if (workspace.workspaceKey !== captured.workspaceKey || workspace.revision !== captured.revision
         || workspace.operation !== captured.operation) return false;
@@ -145,7 +171,7 @@ export function createEditorStore({ initialWorkspace } = {}) {
     const sameSaved = snapshot && Object.entries(fields).every(([name, value]) => value === snapshot.fields[name]);
     update({ ...guestWorkspace({ ...fields }), draftOwnerId: ownerId,
       ownership: snapshot ? { ownerId, eventId: copy.eventId } : null,
-      confirmedSaved: snapshot, savedRevision: sameSaved ? 0 : -1, restoredDraftId: copy.id, restorationChecked: true });
+      confirmedSaved: snapshot, lifecycle, savedRevision: sameSaved ? 0 : -1, restoredDraftId: copy.id, restorationChecked: true });
     if (!writes.restoreRecord(ownerId, copy, Object.entries(fields).every(([name, value]) => value === copy.fields[name]) ? 0 : null)) return false;
     update(workspace);
     return true;
@@ -159,8 +185,8 @@ export function createEditorStore({ initialWorkspace } = {}) {
   return {
     getSnapshot: () => workspace,
     subscribe(listener) { listeners.add(listener); return () => listeners.delete(listener); },
-    editField, confirmSave, confirmPublish, beginOperation, failOperation, reconcile, openSaved, clearPrivate, bindAccount, acceptRecoveredBaseline, adoptReviewedEvent,
-    beginRecoveryFence, settleRecoveryFence, restoreProgress,
+    editField, confirmSave, confirmPublish, beginOperation, failOperation, reconcile, openSaved, clearPrivate, bindAccount, acceptRecoveredBaseline, refreshSavedMetadata, adoptReviewedEvent,
+    beginRecoveryFence, settleRecoveryFence, restoreProgress, acceptLifecycle,
     writeCoordinator: writes,
     startGuest() {
       if (!writes.isBusy() && !writes.hasPublication()) {

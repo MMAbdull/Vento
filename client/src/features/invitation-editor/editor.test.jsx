@@ -14,7 +14,7 @@ import PublicInvitation from '../../pages/PublicInvitation';
 import { emptyFields, GUEST_DRAFT_KEY } from './guestDraftStorage';
 
 const user = { id: 'customer-a', name: 'Customer A', email: 'a@example.test' };
-const savedEvent = eventFixture({ _id: '0123456789abcdef01234567', status: 'draft', title: 'Submitted title', eventType: 'wedding', date: '2027-04-02', time: '18:00', venue: 'Garden', theme: 'classic-rose', language: 'en' });
+const savedEvent = eventFixture({ _id: '0123456789abcdef01234567', owner: user.id, status: 'draft', title: 'Submitted title', eventType: 'wedding', date: '2027-04-02', time: '18:00', venue: 'Garden', theme: 'classic-rose', language: 'en' });
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 const subscriptions = [];
 

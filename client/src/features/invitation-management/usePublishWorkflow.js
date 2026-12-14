@@ -6,6 +6,7 @@ import { useAuthDialog } from '../../auth/AuthDialogContext';
 import { useCurrentUser } from '../../auth/useCurrentUser';
 import { useEditor } from '../invitation-editor/EditorContext';
 import { compareInvitationFields, savedSnapshot } from './compareInvitationFields';
+import { lifecyclePaused } from '../invitation-editor/editorLifecycle';
 
 export function usePublishWorkflow() {
   const auth = useAuth();
@@ -18,7 +19,7 @@ export function usePublishWorkflow() {
   const checkEpoch = useRef(0);
   const publication = useRef(null);
   const checkingNow = useRef(false);
-  const blocked = Boolean(workspace.writeBusy || workspace.operation.pending || workspace.operation.uncertain
+  const blocked = Boolean(lifecyclePaused(workspace) || workspace.writeBusy || workspace.operation.pending || workspace.operation.uncertain
     || workspace.operation.status === 'conflict' || auth.initialLoading || auth.pending || checking);
   useEffect(() => () => { actions.writeCoordinator.releasePublication(publication.current); }, [actions]);
 
@@ -52,7 +53,10 @@ export function usePublishWorkflow() {
           || currentUser.current !== user || latest.workspaceKey !== captured.workspaceKey
           || latest.operation.pending || latest.operation.uncertain
           || latest.confirmedSaved?.contentTag !== captured.confirmedSaved.contentTag) return;
-      if (snapshot.contentTag !== captured.confirmedSaved.contentTag) throw new Error('Saved version changed on the server. Check Saved Version and review it before publishing.');
+      if (snapshot.contentTag !== captured.confirmedSaved.contentTag
+          && !actions.refreshSavedMetadata(result.data, captured.confirmedSaved.contentTag, user.id, lease)) {
+        throw new Error('Saved version changed on the server. Check Saved Version and review it before publishing.');
+      }
       const differences = compareInvitationFields(latest.fields, snapshot);
       setDialog({ stage: final || !differences.length ? 'confirm' : 'differences', snapshot, workspaceKey: captured.workspaceKey, user });
     } catch (failure) {

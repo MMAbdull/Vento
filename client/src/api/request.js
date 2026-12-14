@@ -80,6 +80,7 @@ export function createTransport({ baseUrl = '', fetcher = (...args) => fetch(...
       const kind = status === 401 ? 'authentication' : accountInvalid ? 'account' : status === 403 ? 'authorization'
         : [400, 422].includes(status) ? 'validation' : status >= 500 ? 'server' : 'http';
       const error = new ApiError(status >= 500 ? 'The server could not complete the request' : data?.message || 'Request failed', { status, kind });
+      if (typeof data?.code === 'string' && /^LIFECYCLE_[A-Z_]{1,40}$/.test(data.code)) error.code = data.code;
       // Preserve HTTP status but tell UI consumers not to prompt for an obsolete session.
       if (privateRequest && (status === 401 || accountInvalid) && started !== generation) error.kind = 'stale';
       if (status === 403 && !accountInvalid && started === generation) reset();

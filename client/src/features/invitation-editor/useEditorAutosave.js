@@ -3,6 +3,7 @@ import { useAuth } from '../../auth/AuthContext';
 import { draftRecoveryApi } from '../../api/draftRecoveryApi';
 import { useEditor } from './EditorContext';
 import { invitationFingerprint } from './editorWriteCoordinator';
+import { lifecyclePaused } from './editorLifecycle';
 
 export const PRESERVATION_TIMING = Object.freeze({ debounce: 1000, maxWait: 5000, timeoutMs: 15000 });
 
@@ -77,6 +78,7 @@ export function useEditorAutosave(api = draftRecoveryApi) {
           suspend();
           return;
         }
+        if (lifecyclePaused(current)) { suspend(); return; }
         if (document.hidden) { suspend('hidden'); return; }
         if (current.publicationHeld) { suspend(); return; }
         const pending = current.operation.pending;
@@ -84,7 +86,8 @@ export function useEditorAutosave(api = draftRecoveryApi) {
           firstEditAt = null;
           lastEditAt = null;
         }
-        if (pending && !pending.kind.startsWith('working-copy') && pending !== previous.operation.pending) suspend();
+        if (pending && !pending.kind.startsWith('working-copy') && pending.kind !== 'lifecycle-activity'
+            && pending !== previous.operation.pending) suspend();
         if (current.operation.uncertain || current.operation.status === 'conflict'
             || (previous.operation.pending && !pending && current.operation.status === 'failed')) {
           suspend();
@@ -99,7 +102,8 @@ export function useEditorAutosave(api = draftRecoveryApi) {
           firstEditAt ??= Date.now();
           lastEditAt = Date.now();
           enqueue(current);
-        } else if (previous.operation.uncertain && !current.operation.uncertain && !pending
+        } else if (previous.operation.uncertain && !previous.operation.uncertain.kind.startsWith('lifecycle')
+            && !current.operation.uncertain && !pending
             && current.operation.status === 'confirmed') {
           firstEditAt = Date.now();
           lastEditAt = Date.now();

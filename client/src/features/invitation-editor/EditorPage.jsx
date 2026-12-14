@@ -14,6 +14,9 @@ import { useEditorRecovery } from './useEditorRecovery';
 import EditingProgressReview from './EditingProgressReview';
 import { useDraftLocator } from './useDraftLocator';
 import { useEditorActivity } from './useEditorActivity';
+import { useEditorLifecycle } from './useEditorLifecycle';
+import { lifecyclePaused } from './editorLifecycle';
+import DraftLifecycleNotice from './DraftLifecycleNotice';
 
 const preservationMessages = {
   pending: ['Changes pending preservation.', 'التغييرات بانتظار حفظ تقدم التحرير.'],
@@ -30,11 +33,12 @@ const preservationMessages = {
 export default function EditorPage() {
   const { workspace, actions } = useEditor();
   const { canView } = useEditorSession();
-  const { openAuth } = useAuthDialog();
+  const { openAuth, language } = useAuthDialog();
   const auth = useAuth();
   const saveAction = useEditorActions();
   const preservation = useEditorAutosave();
   const recovery = useEditorRecovery();
+  const lifecycle = useEditorLifecycle();
   useDraftLocator();
   useEditorActivity();
 
@@ -59,6 +63,8 @@ export default function EditorPage() {
 
   return (
     <section className="invitation-editor" aria-label="Invitation editor">
+      <DraftLifecycleNotice status={workspace.lifecycle} language={workspace.fields.language === 'ar' ? 'ar' : language}
+        busy={workspace.writeBusy} onRecover={lifecycle.recover} onRefresh={lifecycle.refresh} />
       <EditingProgressReview review={recovery.review} fields={workspace.fields} busy={workspace.writeBusy}
         onAccept={recovery.acceptReview} onClose={recovery.closeReview} />
       {preservation && <p className="auth-notice" role="status" aria-label="Draft preservation"
@@ -67,7 +73,7 @@ export default function EditorPage() {
       </p>}
       {!auth.authenticated && <p className="auth-notice">Guest designs are temporary. Refreshing or closing this tab loses your edits.</p>}
       {recovery.checking && <p role="status">{workspace.fields.language === 'ar' ? 'جارٍ التحقق من تقدمك المحفوظ…' : 'Checking your saved progress…'}</p>}
-      {(recovery.uncertain || recovery.needsReview) && !recovery.checking && <button type="button" onClick={recovery.recover}>
+      {(recovery.uncertain || recovery.needsReview) && !recovery.checking && !lifecyclePaused(workspace) && <button type="button" onClick={recovery.recover}>
         {recovery.needsReview ? (workspace.fields.language === 'ar' ? 'مراجعة التغييرات المحفوظة' : 'Review saved changes')
           : (workspace.fields.language === 'ar' ? 'التحقق من التقدم المحفوظ' : 'Check saved progress')}
       </button>}
@@ -77,7 +83,7 @@ export default function EditorPage() {
       {workspace.confirmedSaved?.publication?.hasUnpublishedChanges && <p className="auth-notice" role="status">
         Your changes have been saved privately. Guests will continue seeing the previously published version until you publish updates.
       </p>}
-      {(workspace.ownership || workspace.operation.error) && <RecoveryControls />}
+      {(workspace.ownership || workspace.operation.error) && !lifecyclePaused(workspace) && <RecoveryControls />}
       <div className="invitation-editor__workspace">
         <EditorForm
           fields={workspace.fields}
@@ -86,7 +92,8 @@ export default function EditorPage() {
           onSave={() => saveAction.save()}
           saving={saveAction.saving}
           disabled={saveAction.disabled}
-          error={saveAction.error}
+          readOnly={workspace.lifecycle?.unwritable || ['recovery-closed', 'unavailable'].includes(workspace.lifecycle?.state)}
+          error={lifecyclePaused(workspace) ? '' : saveAction.error}
         />
         <InvitationPreview fields={workspace.fields} />
       </div>

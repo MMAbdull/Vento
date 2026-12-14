@@ -5,6 +5,8 @@ const events = require('./eventService');
 const { EventError } = require('../utils/eventVersion');
 const version = require('../utils/draftRecoveryVersion');
 const intentVersion = require('../utils/draftSaveIntent');
+const lifecycle = require('./draftLifecycleService');
+const admission = require('../utils/draftLifecycleAdmission');
 const { validateBody, validateFields, validateManualFields, MAX_SAVE_COMMAND_BYTES } = require('../utils/draftRecoveryValidation');
 
 function capacity(raw, steps) {
@@ -77,13 +79,16 @@ async function reserve(id, owner, body) {
     kind: baseline === null ? 'create' : 'update', eventId: raw.eventId,
     expectedEventTag: body.expectedEventTag, expectedRevision, baseline, fields, contentHash,
     state: 'reserved', createdAt: new Date(), attemptedAt: null };
+  const authority = await lifecycle.copyAuthority(raw, owner);
+  admission.assertActive(authority.raw);
   try {
     let progress;
     try { progress = validateFields(body.fields); } catch {
       // Keep bounded progress intact when only the explicit manual payload is larger.
       progress = undefined;
     }
-    return result('reserved', await repository.reserveIntent(raw, owner, intent, progress));
+    return result('reserved', await repository.reserveIntent(raw, owner, intent, progress,
+      authority.lifecycle.authority === 'working-copy'));
   } catch (error) {
     if (!(error instanceof EventError) || error.statusCode !== 409) throw error;
     const current = await recovery.owned(id, owner);
@@ -155,14 +160,23 @@ async function execute(id, owner, body) {
   if (intent.state === 'attempted' && !(intent.kind === 'create' && body.continueFirstCreate === true)) {
     return inspect(raw, owner);
   }
-  capacity(raw, intent.state === 'reserved' ? 2 : 1);
-  if (intent.state === 'reserved') {
-    raw = await repository.saveState(raw, owner, { saveIntent: { ...intent, state: 'attempted', attemptedAt: new Date() } });
-    intent = raw.saveIntent;
+  let authority;
+  try {
+    authority = await lifecycle.copyAuthority(raw, owner);
+  } catch (error) {
+    if (intent.kind === 'create' && error.statusCode === 404) {
+      throw new EventError('Reserved invitation identity is unavailable', 409);
+    }
+    throw error;
   }
+  admission.assertActive(authority.raw);
+  capacity(raw, 2); // A fresh guarded claim, including continuation, plus acknowledgement.
+  raw = await repository.saveState(raw, owner, { saveIntent: { ...intent, state: 'attempted',
+    attemptedAt: intent.attemptedAt ?? new Date() } }, authority.lifecycle.authority === 'working-copy');
+  intent = raw.saveIntent;
   try {
     if (intent.kind === 'create') {
-      await events.createReservedEvent({ ...intent.fields, owner }, String(raw.eventId));
+      await events.createReservedEvent({ ...intent.fields, owner }, String(raw.eventId), admission.transfer(raw));
     } else {
       await events.updateOwnedEvent(String(raw.eventId), owner, intent.fields, intent.expectedEventTag);
     }

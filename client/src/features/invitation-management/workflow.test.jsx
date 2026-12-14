@@ -747,7 +747,7 @@ describe('MT-04 saved-baseline reviews', () => {
     expect(writes(fetcher)).toHaveLength(0);
   });
 
-  it('revision/metadata-only changes show an explanation instead of an empty table and require acceptance', async () => {
+  it('explicit review explains metadata-only changes, while Publish verifies them without an extra review step', async () => {
     const { server, fetcher } = setup({ initial: '/edit/' + id });
     await screen.findByLabelText('Event Title');
     server.event = eventFixture({ ...server.event, updatedAt: '2026-12-01T12:00:00.000Z' }, 1);
@@ -758,10 +758,11 @@ describe('MT-04 saved-baseline reviews', () => {
     expect(dialog.getByText(/no field differences to display/)).toBeTruthy();
     fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
     fireEvent.click(screen.getByRole('button', { name: 'Publish Event' }));
-    await screen.findByText(/Saved version changed on the server/);
+    dialog = within(await screen.findByRole('dialog', { name: 'Confirm publication of saved version' }));
+    expect(dialog.queryByRole('table')).toBeNull();
+    fireEvent.click(dialog.getByRole('button', { name: 'Cancel' }));
     fireEvent.click(screen.getByRole('button', { name: 'Check Saved Version' }));
-    dialog = within(await screen.findByRole('dialog'));
-    fireEvent.click(dialog.getByRole('button', { name: 'Accept Verified Saved Baseline' }));
+    await screen.findByText('Saved version is current');
     expect(screen.queryByRole('dialog')).toBeNull();
     expect(writes(fetcher)).toHaveLength(0);
     fireEvent.click(screen.getByRole('button', { name: 'Publish Event' }));

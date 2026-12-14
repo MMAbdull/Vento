@@ -13,6 +13,7 @@ const { ObjectId, Long, BSON } = mongoose.mongo;
 const { createApp } = require('../app');
 const version = require('../utils/draftRecoveryVersion');
 const repository = require('../repositories/draftRecoveryRepository');
+const lifecycleWrites = require('../repositories/draftLifecycleRepository');
 const Event = require('../models/Event');
 const DraftRecovery = require('../models/DraftRecovery');
 const origin = 'http://127.0.0.1:38152';
@@ -68,21 +69,26 @@ const bytes = value => BSON.serialize(value);
 async function race(names, first, second) {
   let arrivals = 0, release;
   const gate = new Promise(resolve => { release = resolve; });
+  const timeout = setTimeout(() => release(), 5000);
   const originals = new Map();
   for (const name of new Set(names)) {
-    originals.set(name, repository[name]);
-    repository[name] = async (...args) => {
+    const target = name === 'activity' ? lifecycleWrites : repository;
+    const method = name === 'activity' ? 'activityCopy' : name;
+    originals.set(name, { target, method, run: target[method] });
+    target[method] = async (...args) => {
       if (++arrivals === 2) release();
       await gate;
-      return originals.get(name)(...args);
+      return originals.get(name).run(...args);
     };
   }
   try {
     const results = await Promise.all([first(), second()]);
+    assert.equal(arrivals, 2, 'Both requests must reach their native conditional write');
     assert.deepEqual(results.map(result => result.status).sort(), [200, 409]);
     return results.find(result => result.status === 200).data.data;
   } finally {
-    for (const [name, fn] of originals) repository[name] = fn;
+    clearTimeout(timeout);
+    for (const { target, method, run } of originals.values()) target[method] = run;
   }
 }
 

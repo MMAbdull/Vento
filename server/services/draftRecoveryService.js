@@ -5,6 +5,8 @@ const { EventError } = require('../utils/eventVersion');
 const { FIELDS } = require('../utils/eventContent');
 const version = require('../utils/draftRecoveryVersion');
 const { emptyFields, validateBody, validateFields, validateManualFields } = require('../utils/draftRecoveryValidation');
+const lifecycle = require('./draftLifecycleService');
+const admission = require('../utils/draftLifecycleAdmission');
 
 async function open(owner, body) {
   validateBody(body, ['eventId', 'workspaceKey'], []);
@@ -32,6 +34,7 @@ async function open(owner, body) {
   const raw = { _id: version.identity(owner, scopeKey), owner: new ObjectId(owner), scopeKey, scopeKind, eventId,
     schemaVersion: 1, fields, manualBaseline, writeRevision: Long.ZERO, createdAt: now, updatedAt: now,
     lastMeaningfulActivityAt: null, saveIntent: null };
+  if (scopeKind === 'new') Object.assign(raw, admission.enrollment(owner, eventId, now));
   const result = await repository.initialize(raw);
   return { data: version.dto(result.raw), created: result.created };
 }
@@ -58,7 +61,9 @@ async function update(id, owner, body) {
   const raw = await owned(id, owner);
   version.checkTag(raw, body.expectedContentTag);
   version.revision(raw, true);
-  return version.dto(await repository.updateFields(raw, owner, fields));
+  const authority = await lifecycle.copyAuthority(raw, owner);
+  admission.assertActive(authority.raw);
+  return version.dto(await repository.updateFields(raw, owner, fields, authority.lifecycle.authority === 'working-copy'));
 }
 
 async function fence(id, owner, body) {
@@ -75,9 +80,15 @@ async function activity(id, owner, body, now = Date.now()) {
   const raw = await owned(id, owner);
   version.checkTag(raw, body.expectedContentTag);
   if (raw.saveIntent !== null) throw new EventError('A Save is still being checked', 409);
+  const authority = await lifecycle.copyAuthority(raw, owner);
+  admission.assertActive(authority.raw);
+  if (authority.lifecycle.authority === 'event') return version.dto(raw);
   if (!Number.isFinite(now) || now < raw.createdAt.getTime()) throw new EventError('Activity time requires review', 503);
   if (raw.lastMeaningfulActivityAt && now - raw.lastMeaningfulActivityAt.getTime() < 60000) return version.dto(raw);
   version.revision(raw, true);
+  if (Object.hasOwn(raw, 'lifecycle') || Object.hasOwn(raw, 'entitlementProtection')) {
+    return lifecycle.activityCopy(raw, owner);
+  }
   return version.dto(await repository.activity(raw, owner, now));
 }
 
@@ -105,7 +116,8 @@ async function list(owner, query) {
     items.push({ id: data.id, scopeKind: data.scopeKind, eventId: data.eventId, title: data.fields.title,
       eventType: data.fields.eventType, language: data.fields.language, createdAt: data.createdAt, updatedAt: data.updatedAt,
       manuallySaved: data.manualBaseline !== null,
-      hasProgress: FIELDS.some(name => data.fields[name] !== emptyFields()[name]) });
+      hasProgress: FIELDS.some(name => data.fields[name] !== emptyFields()[name]),
+      lifecycle: (await lifecycle.copyAuthority(raw, owner, new Date(), false)).lifecycle });
   }
   const last = page.at(-1);
   const nextCursor = rows.length > limit ? Buffer.from(JSON.stringify({ createdAt: last.createdAt.toISOString(), id: last._id })).toString('base64url') : null;

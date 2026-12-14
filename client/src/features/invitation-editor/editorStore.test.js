@@ -6,6 +6,41 @@ import { createEditorStore } from './editorStore';
 const event = eventFixture({ status: 'draft', slug: '' });
 afterEach(() => { vi.restoreAllMocks(); sessionStorage.clear(); });
 
+describe('lifecycle metadata acknowledgement', () => {
+  function saved() {
+    const store = createEditorStore();
+    const user = { id: event.owner };
+    store.writeCoordinator.syncEnvironment(user, false, 'editor');
+    store.bindAccount(user.id);
+    store.confirmSave(event, user.id, store.getSnapshot());
+    store.editField('title', 'Newer unsaved fields');
+    return { store, user, lease: store.writeCoordinator.holdPublication(user.id) };
+  }
+
+  it('updates only a matching saved snapshot and retains newer fields and dirty state', () => {
+    const { store, user, lease } = saved();
+    const before = store.getSnapshot();
+    const advanced = eventFixture({ ...event }, 1);
+    expect(store.refreshSavedMetadata(advanced, event.contentTag, user.id, lease)).toBe(true);
+    expect(store.getSnapshot().confirmedSaved.contentTag).toBe(advanced.contentTag);
+    expect(store.getSnapshot().fields).toBe(before.fields);
+    expect(store.getSnapshot().revision).toBe(before.revision);
+    expect(store.getSnapshot().savedRevision).toBe(before.savedRevision);
+  });
+
+  it.each(['content', 'publication', 'stale', 'account'])('rejects %s mismatches without adopting a baseline', kind => {
+    const { store, user, lease } = saved();
+    const next = eventFixture({ ...event,
+      ...(kind === 'content' ? { title: 'Other saved content' } : {}),
+      ...(kind === 'publication' ? { publication: { ...event.publication, hasUnpublishedChanges: true } } : {}),
+    }, 1);
+    if (kind === 'stale') store.writeCoordinator.workspaceChanged();
+    const before = store.getSnapshot().confirmedSaved;
+    expect(store.refreshSavedMetadata(next, event.contentTag, kind === 'account' ? 'foreign' : user.id, lease)).toBe(false);
+    expect(store.getSnapshot().confirmedSaved).toBe(before);
+  });
+});
+
 describe('temporary guest workspace: supersedes guest recovery policy', () => {
   it('keeps only whitelisted fields in memory, without any storage access', () => {
     const read = vi.spyOn(Storage.prototype, 'getItem');

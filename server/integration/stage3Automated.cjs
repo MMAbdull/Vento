@@ -18,7 +18,10 @@ const repo = require('../repositories/eventRepository');
 const service = require('../services/eventService');
 const { contentTag } = require('../utils/eventVersion');
 
-const evidenceFolder = process.argv.includes('--m509') ? 'M509_2026-12-07'
+const evidenceFolder = process.argv.includes('--m7') ? 'M7_2026-12-14'
+  : process.argv.includes('--m606') ? 'M606_2026-12-13'
+  : process.argv.includes('--m605') ? 'M605_2026-12-13'
+  : process.argv.includes('--m509') ? 'M509_2026-12-07'
   : process.argv.includes('--m508') ? 'M508_2026-12-07'
   : process.argv.includes('--m507') ? 'M507_2026-12-07'
   : process.argv.includes('--m506') ? 'M506_2026-12-07'
@@ -39,6 +42,7 @@ const results = [];
 let server, db, app, address, owner, other, sequence = 0;
 let dropResponse = null;
 let browserFault = null;
+const activityRequests = new Map(); // Synthetic harness observation only; never records bodies or credentials.
 let releaseBrowserResponse = null;
 
 async function check(at, name, fn) {
@@ -151,6 +155,9 @@ async function main() {
     return normalJson.call(this, body);
   };
   server = require('node:http').createServer((req, res) => {
+    if ((process.argv.includes('--m606') || process.argv.includes('--m7')) && /^\/api\/(auth|events\/[a-f0-9]{24}|draft-recovery\/[a-f0-9]{64})\/activity$/.test(req.url)) {
+      activityRequests.set(req.url, (activityRequests.get(req.url) ?? 0) + 1);
+    }
     if (browserFault?.mode === 'disconnect-before' && req.url.split('?')[0] === browserFault.path && req.method === browserFault.method) {
       browserFault = null;
       req.socket.destroy();
@@ -377,6 +384,8 @@ async function main() {
               heldEventId = command.eventId;
             } else if (command.action === 'expire-sessions') {
               await db.collection('vento_sessions').updateMany({}, { $set: { expires: new Date(0) } });
+            } else if (command.action === 'activity-counts' && (process.argv.includes('--m606') || process.argv.includes('--m7'))) {
+              console.log(JSON.stringify({ activityRequests: Object.fromEntries(activityRequests), observedAt: new Date().toISOString() }));
             } else if (/^\/api\/(events|auth|draft-recovery)(\/|$)/.test(command.path) && ['GET', 'PUT', 'POST'].includes(command.method)) {
               if (command.delayMs !== undefined && (!Number.isInteger(command.delayMs) || command.delayMs < 1 || command.delayMs > 10000)) throw new Error('Invalid synthetic response delay');
               if (command.mode === 'disconnect-after') dropResponse = command;

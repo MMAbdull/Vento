@@ -54,6 +54,9 @@ export function createDraftRecoveryApi(client = transport) {
     activity: (id, expectedContentTag, options) => call(route(id) + '/activity', {
       ...options, id, method: 'POST', body: { expectedContentTag },
     }),
+    recover: (id, expectedContentTag, options) => call(route(id) + '/recover-draft', {
+      ...options, id, method: 'POST', body: { expectedContentTag },
+    }),
     update: (id, fields, expectedContentTag, options) => call(route(id), { ...options, id, method: 'PUT',
       body: { fields: invitationFields(fields), expectedContentTag } }),
     fence: (id, expectedContentTag, options) => call(route(id) + '/revision-fence', { ...options, id, method: 'POST', body: { expectedContentTag } }),

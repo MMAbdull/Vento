@@ -66,12 +66,13 @@ export function createEditorWriteCoordinator({ getWorkspace, onChange = () => {}
     const previous = record(ownerId, keyOf(workspace));
     if (kind === 'working-copy' && workingTag(expectedTag, workingCopyId) === null) return null;
     if (!permitted(ownerId) || inFlight || previous.pending
-        || (previous.status === 'conflict' && kind !== 'recovery')
+        || (previous.status === 'conflict' && kind !== 'recovery' && !kind.startsWith('lifecycle'))
         || (previous.uncertain && previous.uncertain !== uncertain)
         || (publication && (kind !== 'publish' || !current(publication)))) return null;
     if (['save', 'create'].includes(kind)) queued = null;
     unmanagedOwner = ownerId;
     const token = Object.freeze({ id: ++serial, kind, ownerId, ledgerKey: keyOf(workspace),
+      priorStatus: previous.status, priorError: previous.error,
       workspaceKey: workspace.workspaceKey, epoch, sequence: workspace.revision, savedSequence: workspace.savedRevision,
       domain: kind.startsWith('working-copy') ? 'working-copy' : 'event',
       baseTag: kind.startsWith('working-copy') ? expectedTag ?? null : workspace.confirmedSaved?.contentTag ?? null,
@@ -100,6 +101,7 @@ export function createEditorWriteCoordinator({ getWorkspace, onChange = () => {}
       status: unknown ? 'uncertain' : error?.status === 409 ? 'conflict' : 'failed', lastDomain: token.domain,
       review: error.review ?? null,
       failedCommand: token,
+      code: error.code ?? null,
       error: unknown ? uncertainMessage : error?.message || 'Request failed' });
     if (inFlight === token) inFlight = null;
     onChange();
@@ -153,6 +155,25 @@ export function createEditorWriteCoordinator({ getWorkspace, onChange = () => {}
     if (inFlight || record(ownerId, key).uncertain) return false;
     unmanagedOwner = ownerId;
     put(ownerId, key, { ...idle, status: 'confirmed', acknowledged: Object.freeze({ event: sequence }) });
+    return true;
+  }
+
+  // Read-only lifecycle observations cannot erase an unresolved mutation receipt.
+  function finishObservation(token, commit, settled = false, nextKey = token.ledgerKey) {
+    const previous = record(token.ownerId, token.ledgerKey);
+    if (previous.pending !== token) {
+      if (inFlight === token) { inFlight = null; onChange(); }
+      return false;
+    }
+    if (inFlight === token) inFlight = null;
+    if (!current(token)) { put(token.ownerId, token.ledgerKey, { ...previous, pending: null }); onChange(); return false; }
+    if (nextKey !== token.ledgerKey) owners.get(token.ownerId)?.delete(token.ledgerKey);
+    put(token.ownerId, nextKey, { ...previous, pending: null,
+      uncertain: settled ? null : previous.uncertain,
+      status: settled ? 'confirmed' : token.priorStatus,
+      error: settled ? '' : token.priorError,
+      ...(settled ? { failedCommand: null, review: null, saveCommand: null, code: null } : {}) });
+    if (commit) commit(); else onChange();
     return true;
   }
 
@@ -291,7 +312,7 @@ export function createEditorWriteCoordinator({ getWorkspace, onChange = () => {}
   }
 
   return {
-    begin, fail, confirm, confirmDirect, resolve, beginFence, settleFence, current,
+    begin, fail, confirm, confirmDirect, finishObservation, resolve, beginFence, settleFence, current,
     advance, recoveryScope, bindRecovery,
     forgetPrivate() {
       invalidate(false);

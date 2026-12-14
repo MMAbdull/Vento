@@ -4,6 +4,8 @@ const { EventError, checkTag, eventDTO, revision } = require('../utils/eventVers
 
 const { isLegacy, publishedContent, sameContent, contentFields, publicationInfo } = require('../utils/eventContent');
 const { Long, ObjectId } = require('mongoose').mongo;
+const lifecycle = require('./draftLifecycleService');
+const admission = require('../utils/draftLifecycleAdmission');
 
 async function fenceOwnedEvent(id, owner, expected) {
   const raw = await owned(id, owner);
@@ -30,16 +32,17 @@ async function owned(id, owner) {
 }
 
 async function createEvent(fields) {
-  return eventDTO(await repository.createEvent(fields));
+  const id = new ObjectId();
+  return eventDTO(await repository.createEvent(fields, String(id), admission.enrollment(fields.owner, id, new Date())));
 }
 
 async function prepareSaveFields(fields, owner) {
   return repository.validateFields({ owner: new ObjectId(owner) }, fields);
 }
 
-async function createReservedEvent(fields, id) {
+async function createReservedEvent(fields, id, metadata) {
   validateId(id);
-  return eventDTO(await repository.createEvent(fields, id));
+  return eventDTO(await repository.createEvent(fields, id, metadata));
 }
 
 async function findOwnedEventById(id, owner) {
@@ -111,7 +114,8 @@ async function listOwnedEvents(owner, query) {
   return { items: page.map(row => {
     const dto = Object.fromEntries(Object.entries(row).map(([key, value]) => [key, value instanceof Date ? value.toISOString() : key === '_id' ? String(value) : value]));
     try { dto.publication = publicationInfo(row); } catch { throw new EventError('Published invitation requires review', 503); }
-    return Object.fromEntries([...listFields, 'publication'].filter(key => Object.hasOwn(dto, key)).map(key => [key, dto[key]]));
+    return { ...Object.fromEntries([...listFields, 'publication'].filter(key => Object.hasOwn(dto, key)).map(key => [key, dto[key]])),
+      lifecycle: lifecycle.describe(row, 'event', new Date(), false) };
   }), nextCursor };
 }
 

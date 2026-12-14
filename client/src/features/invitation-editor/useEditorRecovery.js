@@ -14,6 +14,7 @@ import {
 } from './editorRecovery';
 
 function recoveryCommand(operation) {
+  if (operation.uncertain?.kind.startsWith('lifecycle') || operation.code?.startsWith('LIFECYCLE_')) return null;
   if (operation.uncertain) return operation.uncertain;
   return operation.status === 'conflict' && operation.lastDomain === 'working-copy' ? operation.failedCommand : null;
 }

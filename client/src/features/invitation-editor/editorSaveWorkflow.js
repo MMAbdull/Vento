@@ -1,6 +1,6 @@
 import { draftRecoveryApi } from '../../api/draftRecoveryApi';
 import { getEventById, fenceEventRevision } from '../../api/eventApi';
-import { savedSnapshot, versionAdvanced } from '../invitation-management/compareInvitationFields';
+import { savedSnapshot, sameSavedVersion, versionAdvanced } from '../invitation-management/compareInvitationFields';
 import { verifyFence } from '../invitation-management/eventRecoveryVerification';
 import { emptyFields } from './guestDraftStorage';
 import { invitationFingerprint } from './editorWriteCoordinator';
@@ -84,14 +84,15 @@ async function openSaveCopy({ api, writes, token, previous, workspace, phase, gu
         && !sameFields(copy.fields, workspace.confirmedSaved?.fields ?? emptyFields())
         && !sameFields(copy.fields, copy.manualBaseline?.fields ?? emptyFields())) throw recoveryConflict({ copy });
     // A newer working-copy write from another tab is not permission to replace it.
-    if (binding && copy.contentTag !== binding.contentTag && !previous) throw recoveryConflict({ copy });
+    if (binding && copy.contentTag !== binding.contentTag && !previous
+        && (copy.saveIntent || binding.fingerprint !== invitationFingerprint(copy.fields))) throw recoveryConflict({ copy });
     bind(copy);
   }
 
   return copy;
 }
 
-async function reserveSaveCommand({ api, copy, token, phase, guard, bind, remaining }) {
+async function reserveSaveCommand({ api, copy, token, workspace, phase, guard, bind, remaining }) {
   const requestId = crypto.randomUUID();
   phase({ phase: 'reserve', domain: 'event', workingCopyId: copy.id, requestId, expectedTag: copy.contentTag,
     baseFingerprint: invitationFingerprint(copy.fields), intent: null });
@@ -100,6 +101,7 @@ async function reserveSaveCommand({ api, copy, token, phase, guard, bind, remain
     reserved = (await api.reserveSave(copy.id, { requestId, fields: token.fields,
       expectedContentTag: copy.contentTag, expectedEventTag: copy.manualBaseline?.contentTag ?? null }, recoveryOptions)).data;
   } catch (error) {
+    if (error.code?.startsWith('LIFECYCLE_')) throw error;
     if (error.status >= 400 && error.status < 500 && error.status !== 409) throw error;
     const verified = (await api.read(copy.id, recoveryOptions)).data;
     guard();
@@ -123,6 +125,14 @@ async function reserveSaveCommand({ api, copy, token, phase, guard, bind, remain
         event = (await getEventById(verified.eventId, recoveryOptions)).data;
         guard();
         if (event.owner !== token.ownerId || event._id !== verified.eventId) throw recoveryUnknown();
+        const snapshot = savedSnapshot(event);
+        if (remaining > 0 && unchangedContent && !verified.saveIntent
+            && sameSavedVersion(snapshot, workspace.confirmedSaved)
+            && versionAdvanced(snapshot.contentTag, workspace.confirmedSaved.contentTag)) {
+          const aligned = await alignManualBaseline(api, verified, event, guard, phase);
+          bind(aligned);
+          return { retry: aligned, snapshot };
+        }
       }
       throw recoveryConflict({ copy: verified, event });
     }
@@ -139,6 +149,7 @@ async function executeReservedSave(api, copy, intent, token, guard) {
     result = (await api.executeSave(copy.id, { intentId: intent.id, expectedContentTag: copy.contentTag }, recoveryOptions)).data;
     guard();
   } catch (error) {
+    if (error.code?.startsWith('LIFECYCLE_')) throw error;
     if (error.status >= 400 && error.status < 500 && error.status !== 409) throw error;
     const verified = (await api.read(copy.id, recoveryOptions)).data;
     guard();
@@ -190,16 +201,21 @@ export async function saveEditorDraft({ api = draftRecoveryApi, writes, token, p
   if (workspace.confirmedSaved && copy.manualBaseline?.contentTag !== workspace.confirmedSaved.contentTag && !completed) {
     const current = (await getEventById(copy.eventId, recoveryOptions)).data;
     guard();
-    if (current.owner !== token.ownerId || current.contentTag !== workspace.confirmedSaved.contentTag
-        || !sameFields({ ...current, date: current.date.slice(0, 10) }, workspace.confirmedSaved.fields)) throw recoveryConflict();
-    copy = await alignManualBaseline(api, copy, current, guard, phase);
-    bind(copy);
+    const snapshot = savedSnapshot(current);
+    if (current.owner !== token.ownerId || !sameSavedVersion(snapshot, workspace.confirmedSaved)
+        || (snapshot.contentTag !== workspace.confirmedSaved.contentTag
+          && !versionAdvanced(snapshot.contentTag, workspace.confirmedSaved.contentTag))) throw recoveryConflict();
+    workspace = { ...workspace, confirmedSaved: snapshot };
+    if (copy.manualBaseline?.contentTag !== snapshot.contentTag) {
+      copy = await alignManualBaseline(api, copy, current, guard, phase);
+      bind(copy);
+    }
   }
-  const reservation = await reserveSaveCommand({ api, copy, token, phase, guard, bind, remaining });
+  const reservation = await reserveSaveCommand({ api, copy, token, workspace, phase, guard, bind, remaining });
   if (reservation.retry) {
     const verified = reservation.retry;
     return saveEditorDraft({ api, writes, token, previous: null, onPhase, remaining: remaining - 1,
-      workspace: { ...workspace, operation: { ...workspace.operation,
+      workspace: { ...workspace, confirmedSaved: reservation.snapshot ?? workspace.confirmedSaved, operation: { ...workspace.operation,
         recovery: { id: verified.id, contentTag: verified.contentTag } } } });
   }
   const { reserved, requestId } = reservation;

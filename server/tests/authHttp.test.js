@@ -14,6 +14,7 @@ const { Long } = require('mongoose').mongo;
 let server, base, app, collection, now, users, events;
 const ORIGIN = 'http://localhost:5173';
 const DAY = IDLE_MS / 7;
+const OWNER = '000000000000000000000001';
 let passwordHash;
 beforeEach(async () => {
   passwordHash ||= await bcrypt.hash('password8', 4);
@@ -22,7 +23,7 @@ beforeEach(async () => {
   authRepository.findEmailWithPassword = authRepository.findByEmail;
   authRepository.findById = async id => users.get(id);
   authRepository.createUser = async data => {
-    const user = { ...data, _id: String(users.size + 1), status: 'active', role: 'customer' };
+    const user = { ...data, _id: (users.size + 1).toString(16).padStart(24, '0'), status: 'active', role: 'customer' };
     users.set(user._id, user); return user;
   };
   eventRepository.createEvent = async data => { const event = { ...data, _id: '507f1f77bcf86cd799439011', status: 'draft', writeRevision: Long.ZERO }; events.set(event._id, event); return event; };
@@ -84,11 +85,11 @@ test('HTTP registration sets persistent HttpOnly cookie; me restores safe state 
 });
 
 test('HTTP login accepts correct credentials, rejects wrong credentials and inactive users', async () => {
-  users.set('1', { _id: '1', name: 'Customer', email: 'a@example.com', passwordHash, status: 'active' });
+  users.set(OWNER, { _id: OWNER, name: 'Customer', email: 'a@example.com', passwordHash, status: 'active' });
   const c = customer(); await c.bootstrap();
   assert.equal((await c.request('/api/auth/login', 'POST', { email: 'a@example.com', password: 'incorrect' })).status, 401);
   assert.equal((await c.request('/api/auth/login', 'POST', { email: 'a@example.com', password: 'password8' })).status, 200);
-  users.get('1').status = 'disabled';
+  users.get(OWNER).status = 'disabled';
   assert.equal((await c.request('/api/auth/me')).status, 403);
   const d = customer(); await d.bootstrap();
   assert.equal((await d.request('/api/auth/login', 'POST', { email: 'a@example.com', password: 'password8' })).status, 403);
@@ -191,12 +192,12 @@ test('HTTP owner isolation, mutation CSRF, server-owned identity and legacy JWT 
   const a = customer(); await a.register(); const b = customer(); await b.register('b@example.com');
   assert.equal((await a.request('/api/events', 'POST', {}, { 'X-CSRF-Token': 'bad' })).status, 403);
   const created = await a.request('/api/events', 'POST', { title: 'Test', owner: '2', status: 'published' });
-  assert.equal(created.status, 201); assert.equal(created.data.data.owner, '1');
+  assert.equal(created.status, 201); assert.equal(created.data.data.owner, OWNER);
   assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011')).status, 200);
   assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Updated' })).status, 428);
   const saved = await a.request('/api/events/507f1f77bcf86cd799439011', 'PUT', { title: 'Updated', owner: '2', expectedContentTag: created.data.data.contentTag });
   assert.equal(saved.status, 200);
-  assert.equal(events.get('507f1f77bcf86cd799439011').owner, '1');
+  assert.equal(events.get('507f1f77bcf86cd799439011').owner, OWNER);
   assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011/publish', 'PUT', { expectedContentTag: saved.data.data.contentTag })).status, 200);
   assert.equal((await a.request('/api/events/507f1f77bcf86cd799439011/rsvps')).status, 200);
   assert.equal((await b.request('/api/events/507f1f77bcf86cd799439011')).status, 404);
@@ -237,7 +238,7 @@ test('HTTP login rotates sessions, rejects old cookies and old CSRF, and deleted
   assert.equal((await c.request('/api/auth/activity', 'POST', {}, { 'X-CSRF-Token': oldCsrf })).status, 403);
   c.jar.set('vento.sid.dev', oldCookie);
   assert.equal((await c.request('/api/auth/me')).status, 401);
-  c.jar.set('vento.sid.dev', fresh); users.delete('1');
+  c.jar.set('vento.sid.dev', fresh); users.delete(OWNER);
   assert.equal((await c.request('/api/auth/me')).status, 403);
   c.jar.set('vento.sid.dev', fresh);
   assert.equal((await c.request('/api/auth/me')).status, 401);
@@ -289,7 +290,7 @@ test('HTTP parsing errors are bounded and do not leak request body or crash the 
 
 test('HTTP M4 owner listing requires session, rejects owner selectors and projects private fields', async () => {
   const a = customer(); await a.register(); const b = customer(); await b.register('b@example.com');
-  events.set('507f1f77bcf86cd799439011', { _id: '507f1f77bcf86cd799439011', owner: '1', title: 'Owned', status: 'draft', createdAt: new Date(), message: 'Private message', venue: 'Private venue' });
+  events.set('507f1f77bcf86cd799439011', { _id: '507f1f77bcf86cd799439011', owner: OWNER, title: 'Owned', status: 'draft', createdAt: new Date(), message: 'Private message', venue: 'Private venue' });
   assert.equal((await customer().request('/api/events')).status, 401);
   const listed = await a.request('/api/events?limit=20');
   assert.equal(listed.status, 200); assert.equal(listed.data.data.items.length, 1);

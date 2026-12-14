@@ -45,6 +45,10 @@ function setup() {
   }
   return { store, writes, api, client, protocol, dispatch, save, owner,
     fault: next => { fault = next; }, event: () => event,
+    metadata() {
+      event = eventFixture({ ...event }, Number(event.writeRevision) + 1);
+      vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ data: event }) })));
+    },
     publish() {
       event = eventFixture({ ...event, publication: undefined, status: 'published', slug: 'stable-link' }, Number(event.writeRevision) + 1);
       store.confirmPublish(event, store.getSnapshot());
@@ -53,6 +57,64 @@ function setup() {
 }
 
 describe('M5-06 bounded durable Save sequencing', () => {
+  it.each(['/save-intent', '/save'])('retains an authoritative lifecycle rejection from %s without replay or a false content conflict', async endpoint => {
+    const test = setup();
+    const rejected = Object.assign(new ApiError('Draft expired', { status: 409, kind: 'http' }), {
+      code: 'LIFECYCLE_EXPIRED',
+    });
+    test.fault(async (url, options, phase) => {
+      if (phase === 'before' && url.endsWith(endpoint)) {
+        test.store.editField('message', 'Newer local fields remain');
+        throw rejected;
+      }
+    });
+
+    expect(await test.save()).toBe(false);
+    expect(test.store.getSnapshot().operation.code).toBe('LIFECYCLE_EXPIRED');
+    expect(test.store.getSnapshot().operation.review).toBeNull();
+    expect(test.store.getSnapshot().fields.message).toBe('Newer local fields remain');
+    expect(test.dispatch).not.toHaveBeenCalled();
+    expect(test.client.request.mock.calls.filter(([url]) => url.endsWith(endpoint))).toHaveLength(1);
+    expect(Boolean(test.protocol.getCopy().saveIntent)).toBe(endpoint === '/save');
+  });
+
+  it('retains lifecycle admission rejection during bounded reconciliation of a lost first Save', async () => {
+    const test = setup();
+    let attempts = 0;
+    test.fault(async (url, options, phase) => {
+      if (phase !== 'before' || !url.endsWith('/save')) return;
+      attempts += 1;
+      if (attempts === 1) throw new ApiError('Response interrupted');
+      throw Object.assign(new ApiError('Draft expired', { status: 409, kind: 'http' }), { code: 'LIFECYCLE_EXPIRED' });
+    });
+
+    expect(await test.save()).toBe(false);
+    expect(attempts).toBe(2);
+    expect(test.store.getSnapshot().operation.code).toBe('LIFECYCLE_EXPIRED');
+    expect(test.protocol.getCopy().saveIntent).toBeTruthy();
+    expect(test.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('safely aligns a metadata-only Event revision during one explicit Save without losing newer local edits', async () => {
+    const test = setup();
+    expect(await test.save()).toBe(true);
+    test.metadata();
+    test.store.editField('title', 'Captured current fields');
+    let conflicted = false;
+    test.fault(async (url, options, phase) => {
+      if (!conflicted && phase === 'before' && url.endsWith('/save-intent')) {
+        conflicted = true;
+        test.store.editField('message', 'Newer local message');
+        throw new ApiError('Lifecycle revision changed', { status: 409, kind: 'http' });
+      }
+    });
+    expect(await test.save()).toBe(true);
+    expect(conflicted).toBe(true);
+    expect(test.event().title).toBe('Captured current fields');
+    expect(test.store.getSnapshot().fields.message).toBe('Newer local message');
+    expect(test.protocol.eventWrites.map(([, options]) => options.method)).toEqual(['POST', 'PUT']);
+    expect(test.store.getSnapshot().operation.uncertain).toBeNull();
+  });
   it('confirms only the captured sequence, preserves newer fields and binds the reserved identity', async () => {
     const test = setup();
     test.fault(async (url, options, phase) => {

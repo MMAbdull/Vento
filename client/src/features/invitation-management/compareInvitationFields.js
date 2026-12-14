@@ -49,6 +49,15 @@ export function compareInvitationFields(current, saved) {
     .map(([key, label]) => ({ key, label, previous: saved.fields[key], current: current[key] }));
 }
 
+// A lifecycle/fence/protection revision is not a saved-content change.
+export function sameSavedVersion(left, right) {
+  return Boolean(left && right && left.eventId === right.eventId && left.status === right.status
+    && left.slug === right.slug && left.updatedAt === right.updatedAt
+    && Object.keys(FIELD_LABELS).every(key => left.fields[key] === right.fields[key])
+    && ['hasPublishedVersion', 'hasUnpublishedChanges', 'publishedAt', 'eventType']
+      .every(key => left.publication[key] === right.publication[key]));
+}
+
 export function readableValue(value, field) {
   if (value === '') return '(empty)';
   if (field === 'language') return value === 'ar' ? 'Arabic (العربية)' : 'English';

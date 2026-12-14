@@ -2,7 +2,10 @@ const { createHash } = require('node:crypto');
 const { Long, BSON } = require('mongoose').mongo;
 
 const { FIELDS, publishedContent, publicationInfo } = require('./eventContent');
-const GUARDED = ['owner', ...FIELDS, 'status', 'slug', 'createdAt', 'updatedAt', 'writeRevision', 'contentModelVersion', 'draftSavedAt', 'publishedSnapshot'];
+const { canonicalLifecycle } = require('./draftLifecycle');
+const { canonicalProtection } = require('../services/invitationEntitlements');
+const OPTIONAL_METADATA = ['lifecycle', 'entitlementProtection'];
+const GUARDED = ['owner', ...FIELDS, 'status', 'slug', 'createdAt', 'updatedAt', 'writeRevision', 'contentModelVersion', 'draftSavedAt', 'publishedSnapshot', ...OPTIONAL_METADATA];
 
 class EventError extends Error {
   constructor(message, statusCode = 400) {
@@ -23,6 +26,14 @@ function revision(raw, writable = false) {
 function cell(raw, name) {
   if (!Object.hasOwn(raw, name)) return { present: false, type: 'missing' };
   const value = raw[name];
+  if (OPTIONAL_METADATA.includes(name)) {
+    try {
+      const canonical = name === 'lifecycle' ? canonicalLifecycle(value) : canonicalProtection(value);
+      return { present: true, type: 'object', value, encoded: BSON.serialize(canonical).toString('hex') };
+    } catch {
+      throw new EventError('Invitation metadata requires review', 503);
+    }
+  }
   if (value === null) return { present: true, type: 'null', value, encoded: null };
   if (typeof value === 'string') return { present: true, type: 'string', value, encoded: value };
   if (value instanceof Date && Number.isFinite(value.getTime())) return { present: true, type: 'date', value, encoded: String(value.getTime()) };
@@ -40,7 +51,9 @@ function cell(raw, name) {
 
 function contentTag(raw) {
   const version = revision(raw);
-  const tuple = ['vento-event-v2', String(raw._id), ...GUARDED.map(name => {
+  // Absent optional metadata must not alter any pre-M6 tag or durable baseline.
+  const tagged = GUARDED.filter(name => !OPTIONAL_METADATA.includes(name) || Object.hasOwn(raw, name));
+  const tuple = ['vento-event-v2', String(raw._id), ...tagged.map(name => {
     const item = cell(raw, name);
     return [name, item.type, item.encoded ?? null];
   })];
